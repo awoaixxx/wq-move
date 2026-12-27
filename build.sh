@@ -58,7 +58,7 @@ mkdir -p "$APP"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
     -miphoneos-version-min="$MINIMUM_IOS_VERSION" \
-    -isysroot "$SDK" -Wall -Wextra -Werror -O2 \
+    -isysroot "$SDK" -Wall -Wextra -Werror -Wno-error=deprecated-declarations -O2 \
     -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework ImageIO \
     WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQTheme.m WQHotdog.m WQMVTransfer.m main.m -lsqlite3 -lz -o "$APP/WQMove"
 cp Info.plist "$APP/Info.plist"
