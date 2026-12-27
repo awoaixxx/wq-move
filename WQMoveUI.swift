@@ -5,7 +5,7 @@ import UIKit
 /// main.m. The core owns all state and flow logic (source/target picking,
 /// folder selection, local move, LAN transfer, update check); this model
 /// only carries display strings and tap callbacks.
-@objc final class WQMVHomeModel: NSObject, ObservableObject {
+@objc(WQMVHomeModel) final class WQMVHomeModel: NSObject, ObservableObject {
     @objc var sourceDetail: String = "请选择" { didSet { objectWillChange.send() } }
     @objc var targetDetail: String = "请选择" { didSet { objectWillChange.send() } }
     @objc var sourceIsOfficial: Bool = false { didSet { objectWillChange.send() } }
