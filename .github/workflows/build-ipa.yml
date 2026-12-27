@@ -26,7 +26,7 @@ jobs:
       - name: Build (unsigned)
         run: |
           set -o pipefail
-          ./build.sh 2>&1 | tee /tmp/build.log || { tail -n 60 /tmp/build.log | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          ./build.sh 2>&1 | tee /tmp/build.log || { MSG=$(grep -A 8 'Undefined symbols' /tmp/build.log | head -20 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}'); echo "::error::$MSG"; tail -n 60 /tmp/build.log | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
