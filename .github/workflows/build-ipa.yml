@@ -24,7 +24,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build (unsigned)
-        run: ./build.sh
+        run: |
+          set -o pipefail
+          ./build.sh 2>&1 | tee /tmp/build.log || { tail -n 60 /tmp/build.log | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
