@@ -6,9 +6,13 @@ ios微信聊天迁移
 
 由 AI 制作，感谢原项目开源作者 [kolbicz](https://github.com/kolbicz)。
 
-基于 [WQ Files](https://github.com/kolbicz/WQFiles) 的逃逸核心（`WQAccess` / `WQLaunchServices` / `WQUI` 等，v1.5 起同步上游 v0.9.93），界面全部重写。底层是 worse_query 沙盒技术，无需越狱、无需内核漏洞。仅支持 iOS 26.0–26.7.2 / 27.x；新版 iOS 随时可能让它失效。
+逃逸核心为 `WQAccess` / `WQLaunchServices` / `WQUI` 等（v1.5 起同步上游 v0.9.93），界面全部重写。底层是 worse_query 沙盒技术，无需越狱、无需内核漏洞。仅支持 iOS 26.0–26.7.2 / 27.x；新版 iOS 随时可能让它失效。
 
 ## 更新说明
+
+### v1.6
+
+主界面按 Apple SwiftUI 设计规范重写（原生 List、SF Symbols、动态字体、深色模式），功能不变；项目地址更新为 https://github.com/awoaixxx/wq-move，更新检查同步指向新仓库。
 
 ### v1.5
 
