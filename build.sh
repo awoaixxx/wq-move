@@ -71,7 +71,7 @@ for src in WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m 
 done
 xcrun --sdk iphoneos swiftc -target "arm64-apple-ios$MINIMUM_IOS_VERSION" -sdk "$SDK" \
     "${OBJC_OBJECTS[@]}" "$OUT/WQMoveUI.o" \
-    -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework ImageIO \
+    -framework SwiftUI -framework Combine -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework ImageIO \
     -lsqlite3 -lz -o "$APP/WQMove"
 cp Info.plist "$APP/Info.plist"
 cp -R zh-Hans.lproj en.lproj "$APP/"
