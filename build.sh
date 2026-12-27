@@ -56,11 +56,23 @@ trap cleanup EXIT
 APP="$OUT/Payload/WQMove.app"
 mkdir -p "$APP"
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
-    -miphoneos-version-min="$MINIMUM_IOS_VERSION" \
-    -isysroot "$SDK" -Wall -Wextra -Werror -Wno-error=deprecated-declarations -O2 \
+# SwiftUI home screen (WQMoveUI.swift) bridges to the ObjC core in main.m.
+xcrun --sdk iphoneos swiftc -parse-as-library -O \
+    -target "arm64-apple-ios$MINIMUM_IOS_VERSION" -sdk "$SDK" \
+    -module-name WQMove -c WQMoveUI.swift -o "$OUT/WQMoveUI.o"
+OBJC_OBJECTS=()
+for src in WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQTheme.m WQHotdog.m WQMVTransfer.m main.m; do
+    obj="$OUT/${src%.m}.o"
+    xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
+        -miphoneos-version-min="$MINIMUM_IOS_VERSION" \
+        -isysroot "$SDK" -Wall -Wextra -Werror -Wno-error=deprecated-declarations -O2 \
+        -c "$src" -o "$obj"
+    OBJC_OBJECTS+=("$obj")
+done
+xcrun --sdk iphoneos swiftc -target "arm64-apple-ios$MINIMUM_IOS_VERSION" -sdk "$SDK" \
+    "${OBJC_OBJECTS[@]}" "$OUT/WQMoveUI.o" \
     -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework ImageIO \
-    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQTheme.m WQHotdog.m WQMVTransfer.m main.m -lsqlite3 -lz -o "$APP/WQMove"
+    -lsqlite3 -lz -o "$APP/WQMove"
 cp Info.plist "$APP/Info.plist"
 cp -R zh-Hans.lproj en.lproj "$APP/"
 cp icons/AppIcon*.png "$APP/"
