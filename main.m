@@ -4598,7 +4598,25 @@ static BOOL WQMVIsSinglePathComponent(NSString *name)
 // calls it.
 static void WQMVCheckForUpdateManually(void);
 
-@interface WQMVMainViewController : UITableViewController
+// SwiftUI home screen bridge (WQMoveUI.swift). The model carries display
+// strings and tap callbacks; all flow logic stays in this file.
+@interface WQMVHomeModel : NSObject
+@property (nonatomic, copy) NSString *sourceDetail;
+@property (nonatomic, copy) NSString *targetDetail;
+@property (nonatomic) BOOL sourceIsOfficial;
+@property (nonatomic) BOOL targetIsOfficial;
+@property (nonatomic) BOOL canMove;
+@property (nonatomic, copy) NSString *versionText;
+@property (nonatomic, copy, nullable) void (^onSelectSource)(void);
+@property (nonatomic, copy, nullable) void (^onSelectTarget)(void);
+@property (nonatomic, copy, nullable) void (^onStartMove)(void);
+@property (nonatomic, copy, nullable) void (^onCheckUpdate)(void);
+@property (nonatomic, copy, nullable) void (^onOpenGitHub)(void);
+@property (nonatomic, copy, nullable) void (^onOpenTelegram)(void);
++ (UIViewController *)makeHomeViewControllerWithModel:(WQMVHomeModel *)model;
+@end
+
+@interface WQMVMainViewController : UIViewController
 @end
 
 @implementation WQMVMainViewController {
@@ -4606,7 +4624,7 @@ static void WQMVCheckForUpdateManually(void);
     WQMVApp *_Nullable _appB;
     NSArray<NSString *> *_selectedFolders;
     BOOL _appGroupChecked;
-    UIButton *_Nullable _moveButton;
+    WQMVHomeModel *_homeModel;
     WQMVTransferChoiceState *_Nullable _pendingTransferChoice;
     NSString *_Nullable _receiveDestinationLabel;
     WQMVTransferStore *_transferStore;
@@ -4619,9 +4637,10 @@ static void WQMVCheckForUpdateManually(void);
 
 - (instancetype)init
 {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _selectedFolders = @[];
+        _homeModel = [WQMVHomeModel new];
     }
     return self;
 }
@@ -4630,7 +4649,29 @@ static void WQMVCheckForUpdateManually(void);
 {
     [super viewDidLoad];
     self.title = @"微信迁移";
-    [self installBottomFooter];
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    __weak typeof(self) weakSelf = self;
+    _homeModel.onSelectSource = ^{ [weakSelf selectSource]; };
+    _homeModel.onSelectTarget = ^{ [weakSelf selectTarget]; };
+    _homeModel.onStartMove = ^{ [weakSelf startMoveTapped]; };
+    _homeModel.onCheckUpdate = ^{ [weakSelf checkUpdateTapped]; };
+    _homeModel.onOpenGitHub = ^{ [weakSelf openFooterGitHubLink]; };
+    _homeModel.onOpenTelegram = ^{ [weakSelf openFooterTelegramLink]; };
+    NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    NSString *build = NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"];
+    _homeModel.versionText = [NSString stringWithFormat:@"版本 %@ (%@)", version ?: @"", build ?: @""];
+    UIViewController *home = [WQMVHomeModel makeHomeViewControllerWithModel:_homeModel];
+    [self addChildViewController:home];
+    home.view.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:home.view];
+    [NSLayoutConstraint activateConstraints:@[
+        [home.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [home.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [home.view.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [home.view.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
+    [home didMoveToParentViewController:self];
+    [self refreshHomeModel];
     [self checkAppGroupOnce];
     [self installTransferReceiver];
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -4660,28 +4701,9 @@ static void WQMVCheckForUpdateManually(void);
     [_transferReceiver stop];
 }
 
-// Footer icon links (GitHub / Telegram): 44pt tap targets showing the
-// brand marks as template images, tinted with the label color so they
-// read in both light and dark mode. The destination URLs live only here,
-// never as visible text in the footer.
-- (UIButton *)footerIconButtonWithImageName:(NSString *)imageName
-                        accessibilityLabel:(NSString *)accessibilityLabel
-                                    action:(SEL)action
-{
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImage *image = [[UIImage imageNamed:imageName]
-        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    [button setImage:image forState:UIControlStateNormal];
-    button.tintColor = [UIColor labelColor];
-    button.accessibilityLabel = accessibilityLabel;
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return button;
-}
-
 - (void)openFooterGitHubLink
 {
-    [self openFooterLink:@"https://github.com/xqwzka/wq-move"];
+    [self openFooterLink:@"https://github.com/awoaixxx/wq-move"];
 }
 
 - (void)openFooterTelegramLink
@@ -4696,118 +4718,9 @@ static void WQMVCheckForUpdateManually(void);
     [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
 }
 
-// Footer pinned to the bottom of the screen, horizontally centered. A
-// tableFooterView sits right under the content when the content is short,
-// so the footer is a subview of the table view pinned to the frame/safe-area
-// guides so it stays at the screen bottom, and the table gets a matching
-// bottom inset so content never hides under it.
-//
-// Centering: the footer is a UITextView showing an attributed string
-// (for the tappable links), and UITextView takes line alignment from
-// the attributed string's paragraph style. Setting textAlignment
-// BEFORE assigning attributedText does nothing: the assignment
-// replaces the text storage with a string that had no paragraph
-// style, so lines fall back to default left alignment. The centered
-// paragraph style must be part of the attributed string itself.
-//
-// Below the text lines, a centered row of GitHub/Telegram icon buttons
-// provides the project and TG jumps; no URL text is shown in the footer.
-// Below the icon row, a tappable 检查更新 line runs a manual update check.
-- (void)installBottomFooter
-{
-    UIView *footer = [UIView new];
-    footer.translatesAutoresizingMaskIntoConstraints = NO;
-    UITextView *credits = [UITextView new];
-    credits.translatesAutoresizingMaskIntoConstraints = NO;
-    credits.editable = NO;
-    credits.scrollEnabled = NO;
-    credits.backgroundColor = [UIColor clearColor];
-    credits.textContainerInset = UIEdgeInsetsZero;
-    credits.textContainer.lineFragmentPadding = 0;
-    credits.textAlignment = NSTextAlignmentCenter;
-    NSMutableParagraphStyle *centeredStyle = [NSMutableParagraphStyle new];
-    centeredStyle.alignment = NSTextAlignmentCenter;
-    NSDictionary *baseAttributes = @{
-        NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
-        NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
-        NSParagraphStyleAttributeName: centeredStyle,
-    };
-    NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
-        initWithString:@"基于 kolbicz 的 WQFiles 开发\n仅支持 iOS 26.0–26.7.2 / 27.x"
-        attributes:baseAttributes];
-    [text addAttribute:NSLinkAttributeName value:@"https://github.com/kolbicz"
-                 range:[text.string rangeOfString:@"kolbicz"]];
-    [text addAttribute:NSLinkAttributeName value:@"https://github.com/kolbicz/WQFiles"
-                 range:[text.string rangeOfString:@"WQFiles"]];
-    credits.attributedText = text;
-    // Re-assert after the assignment; the paragraph style above is
-    // what actually centers the lines.
-    credits.textAlignment = NSTextAlignmentCenter;
-    [footer addSubview:credits];
-    // Icon row: GitHub + Telegram marks as the jumps to the project repo
-    // and TG. No URL text is shown in the footer.
-    UIStackView *iconRow = [UIStackView new];
-    iconRow.translatesAutoresizingMaskIntoConstraints = NO;
-    iconRow.axis = UILayoutConstraintAxisHorizontal;
-    iconRow.alignment = UIStackViewAlignmentCenter;
-    iconRow.distribution = UIStackViewDistributionEqualSpacing;
-    iconRow.spacing = 28;
-    UIButton *gitHubButton = [self footerIconButtonWithImageName:@"FooterGitHub"
-                                             accessibilityLabel:@"GitHub 项目地址"
-                                                         action:@selector(openFooterGitHubLink)];
-    UIButton *telegramButton = [self footerIconButtonWithImageName:@"FooterTelegram"
-                                                accessibilityLabel:@"Telegram"
-                                                            action:@selector(openFooterTelegramLink)];
-    [iconRow addArrangedSubview:gitHubButton];
-    [iconRow addArrangedSubview:telegramButton];
-    [footer addSubview:iconRow];
-    UIButton *updateButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    updateButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [updateButton setTitle:@"检查更新" forState:UIControlStateNormal];
-    updateButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    [updateButton addTarget:self action:@selector(checkUpdateTapped) forControlEvents:UIControlEventTouchUpInside];
-    [footer addSubview:updateButton];
-    [NSLayoutConstraint activateConstraints:@[
-        [credits.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:16],
-        [credits.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-16],
-        [credits.topAnchor constraintEqualToAnchor:footer.topAnchor constant:8],
-        [iconRow.topAnchor constraintEqualToAnchor:credits.bottomAnchor constant:2],
-        [iconRow.centerXAnchor constraintEqualToAnchor:footer.centerXAnchor],
-        [updateButton.topAnchor constraintEqualToAnchor:iconRow.bottomAnchor constant:2],
-        [updateButton.centerXAnchor constraintEqualToAnchor:footer.centerXAnchor],
-        [updateButton.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-8],
-        [gitHubButton.widthAnchor constraintEqualToConstant:44],
-        [gitHubButton.heightAnchor constraintEqualToConstant:44],
-        [telegramButton.widthAnchor constraintEqualToConstant:44],
-        [telegramButton.heightAnchor constraintEqualToConstant:44],
-    ]];
-    [self.tableView addSubview:footer];
-    UILayoutGuide *frame = self.tableView.frameLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [footer.leadingAnchor constraintEqualToAnchor:frame.leadingAnchor],
-        [footer.trailingAnchor constraintEqualToAnchor:frame.trailingAnchor],
-        [footer.bottomAnchor constraintEqualToAnchor:self.tableView.safeAreaLayoutGuide.bottomAnchor],
-        [footer.heightAnchor constraintEqualToConstant:140],
-    ]];
-    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 140, 0);
-    self.tableView.verticalScrollIndicatorInsets = UIEdgeInsetsMake(0, 0, 140, 0);
-}
-
 - (void)checkUpdateTapped
 {
     WQMVCheckForUpdateManually();
-}
-
-- (void)updateMoveButton
-{
-    if (!_moveButton) return;
-    BOOL ready = [self readyToMove];
-    _moveButton.enabled = ready;
-    UIButtonConfiguration *config = _moveButton.configuration;
-    if (!config) return;
-    config.baseBackgroundColor = ready ? WQMVWeChatGreen() : [UIColor systemGray4Color];
-    config.baseForegroundColor = ready ? [UIColor whiteColor] : [UIColor secondaryLabelColor];
-    _moveButton.configuration = config;
 }
 
 - (void)checkAppGroupOnce
@@ -4832,150 +4745,79 @@ static void WQMVCheckForUpdateManually(void);
     return _appA && _appB && _selectedFolders.count > 0;
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+- (void)refreshHomeModel
 {
-    (void)tableView;
-    return 2;
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
-{
-    (void)tableView;
-    return section == 0 ? 2 : 1;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
-{
-    if (indexPath.section == 1) {
-        static NSString *moveReuseID = @"WQMVMoveCell";
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:moveReuseID];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:moveReuseID];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.backgroundColor = [UIColor clearColor];
-            cell.contentView.backgroundColor = [UIColor clearColor];
-            UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-            UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
-            config.title = @"开始移动";
-            config.baseBackgroundColor = WQMVWeChatGreen();
-            config.baseForegroundColor = [UIColor whiteColor];
-            config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-            config.contentInsets = NSDirectionalEdgeInsetsMake(14, 0, 14, 0);
-            config.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *attributes) {
-                NSMutableDictionary *updated = [attributes mutableCopy];
-                updated[NSFontAttributeName] = [UIFont boldSystemFontOfSize:17];
-                return updated;
-            };
-            button.configuration = config;
-            [button addTarget:self action:@selector(startMoveTapped) forControlEvents:UIControlEventTouchUpInside];
-            button.translatesAutoresizingMaskIntoConstraints = NO;
-            [cell.contentView addSubview:button];
-            [NSLayoutConstraint activateConstraints:@[
-                [button.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
-                [button.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor],
-                [button.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
-                [button.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor],
-                [button.heightAnchor constraintEqualToConstant:52],
-            ]];
-            _moveButton = button;
-        }
-        [self updateMoveButton];
-        return cell;
-    }
-    static NSString *reuseID = @"WQMVMainCell";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseID];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:reuseID];
-    cell.accessoryView = nil;
-    UIListContentConfiguration *config = [cell defaultContentConfiguration];
-    config.imageProperties.maximumSize = CGSizeMake(30, 30);
-    config.imageProperties.tintColor = WQMVWeChatGreen();
-    config.textProperties.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    config.secondaryTextProperties.color = [UIColor secondaryLabelColor];
-    WQMVApp *selectedApp = nil;
-    if (indexPath.row == 0) {
-        config.text = @"需要迁移的微信";
-        config.image = [UIImage systemImageNamed:@"bubble.left.and.bubble.right.fill"];
-        selectedApp = _appA;
-        if (_appA) {
-            if (_appA.isTempFolder) {
-                config.secondaryText = _selectedFolders.count
-                    ? [NSString stringWithFormat:@"聊天记录 · 已选 %lu 个文件夹", (unsigned long)_selectedFolders.count]
-                    : @"聊天记录 · 未选文件夹";
-            } else if (_appA.isBackupStamp) {
-                config.secondaryText = _selectedFolders.count
-                    ? [NSString stringWithFormat:@"被覆盖的聊天记录 · %@ · 已选 %lu 个文件夹", _appA.title, (unsigned long)_selectedFolders.count]
-                    : [NSString stringWithFormat:@"被覆盖的聊天记录 · %@ · 未选文件夹", _appA.title];
-            } else {
-                config.secondaryText = _selectedFolders.count
-                    ? [NSString stringWithFormat:@"%@ · %@ · 已选 %lu 个文件夹", _appA.title, _appA.bundleID, (unsigned long)_selectedFolders.count]
-                    : [NSString stringWithFormat:@"%@ · %@ · 未选文件夹", _appA.title, _appA.bundleID];
-            }
+    if (!_homeModel) return;
+    if (_appA) {
+        if (_appA.isTempFolder) {
+            _homeModel.sourceDetail = _selectedFolders.count
+                ? [NSString stringWithFormat:@"聊天记录 · 已选 %lu 个文件夹", (unsigned long)_selectedFolders.count]
+                : @"聊天记录 · 未选文件夹";
+        } else if (_appA.isBackupStamp) {
+            _homeModel.sourceDetail = _selectedFolders.count
+                ? [NSString stringWithFormat:@"被覆盖的聊天记录 · %@ · 已选 %lu 个文件夹", _appA.title, (unsigned long)_selectedFolders.count]
+                : [NSString stringWithFormat:@"被覆盖的聊天记录 · %@ · 未选文件夹", _appA.title];
         } else {
-            config.secondaryText = @"请选择";
+            _homeModel.sourceDetail = _selectedFolders.count
+                ? [NSString stringWithFormat:@"%@ · %@ · 已选 %lu 个文件夹", _appA.title, _appA.bundleID, (unsigned long)_selectedFolders.count]
+                : [NSString stringWithFormat:@"%@ · %@ · 未选文件夹", _appA.title, _appA.bundleID];
         }
     } else {
-        config.text = @"移动到";
-        config.image = [UIImage systemImageNamed:@"tray.and.arrow.down.fill"];
-        selectedApp = _appB;
-        if (_appB) {
-            if (_appB.isRemoteDevice) {
-                config.secondaryText = [NSString stringWithFormat:@"传到：%@", _appB.title];
-            } else if (_appB.isTempFolder) {
-                config.secondaryText = @"聊天记录";
-            } else {
-                config.secondaryText = [NSString stringWithFormat:@"%@ · %@", _appB.title, _appB.bundleID];
-            }
-        } else {
-            config.secondaryText = @"请选择";
-        }
+        _homeModel.sourceDetail = @"请选择";
     }
-    cell.contentConfiguration = config;
-    BOOL official = selectedApp && WQMVIsOfficialWeChat(selectedApp.bundleID);
-    cell.accessoryView = WQMVTagAccessoryView(official);
-    cell.accessoryType = official ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
-    return cell;
+    if (_appB) {
+        if (_appB.isRemoteDevice) {
+            _homeModel.targetDetail = [NSString stringWithFormat:@"传到：%@", _appB.title];
+        } else if (_appB.isTempFolder) {
+            _homeModel.targetDetail = @"聊天记录";
+        } else {
+            _homeModel.targetDetail = [NSString stringWithFormat:@"%@ · %@", _appB.title, _appB.bundleID];
+        }
+    } else {
+        _homeModel.targetDetail = @"请选择";
+    }
+    _homeModel.sourceIsOfficial = _appA && WQMVIsOfficialWeChat(_appA.bundleID);
+    _homeModel.targetIsOfficial = _appB && WQMVIsOfficialWeChat(_appB.bundleID);
+    _homeModel.canMove = [self readyToMove];
 }
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+- (void)selectSource
 {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1) {
-        [self startMoveTapped];
-        return;
-    }
     __weak typeof(self) weakSelf = self;
-    if (indexPath.row == 0) {
-        WQMVAppPickerViewController *picker =
-            [[WQMVAppPickerViewController alloc] initForA:YES
-                                      forbiddenDataPath:_appB.documentsPath
-                                             completion:^(WQMVApp *app) {
-            __strong typeof(self) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            WQMVFolderListViewController *folders =
-                [[WQMVFolderListViewController alloc] initWithApp:app completion:^(NSArray<NSString *> *names) {
-                __strong typeof(self) strongSelf2 = weakSelf;
-                if (!strongSelf2) return;
-                strongSelf2->_appA = app;
-                strongSelf2->_selectedFolders = names;
-                [strongSelf2.navigationController popToRootViewControllerAnimated:YES];
-                [strongSelf2.tableView reloadData];
-            }];
-            [strongSelf.navigationController pushViewController:folders animated:YES];
+    WQMVAppPickerViewController *picker =
+        [[WQMVAppPickerViewController alloc] initForA:YES
+                                  forbiddenDataPath:_appB.documentsPath
+                                         completion:^(WQMVApp *app) {
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        WQMVFolderListViewController *folders =
+            [[WQMVFolderListViewController alloc] initWithApp:app completion:^(NSArray<NSString *> *names) {
+            __strong typeof(self) strongSelf2 = weakSelf;
+            if (!strongSelf2) return;
+            strongSelf2->_appA = app;
+            strongSelf2->_selectedFolders = names;
+            [strongSelf2.navigationController popToRootViewControllerAnimated:YES];
+            [strongSelf2 refreshHomeModel];
         }];
-        [self.navigationController pushViewController:picker animated:YES];
-    } else {
-        WQMVAppPickerViewController *picker =
-            [[WQMVAppPickerViewController alloc] initForA:NO
-                                      forbiddenDataPath:_appA.documentsPath
-                                             completion:^(WQMVApp *app) {
-            __strong typeof(self) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf->_appB = app;
-            [strongSelf.navigationController popToRootViewControllerAnimated:YES];
-            [strongSelf.tableView reloadData];
-        }];
-        [self.navigationController pushViewController:picker animated:YES];
-    }
+        [strongSelf.navigationController pushViewController:folders animated:YES];
+    }];
+    [self.navigationController pushViewController:picker animated:YES];
+}
+
+- (void)selectTarget
+{
+    __weak typeof(self) weakSelf = self;
+    WQMVAppPickerViewController *picker =
+        [[WQMVAppPickerViewController alloc] initForA:NO
+                                  forbiddenDataPath:_appA.documentsPath
+                                         completion:^(WQMVApp *app) {
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_appB = app;
+        [strongSelf.navigationController popToRootViewControllerAnimated:YES];
+        [strongSelf refreshHomeModel];
+    }];
+    [self.navigationController pushViewController:picker animated:YES];
 }
 
 - (void)startMoveTapped
@@ -5181,7 +5023,7 @@ static void WQMVCheckForUpdateManually(void);
                             strongSelf2->_appA = nil;
                             strongSelf2->_appB = nil;
                             strongSelf2->_selectedFolders = @[];
-                            [strongSelf2.tableView reloadData];
+                            [strongSelf2 refreshHomeModel];
                         }
                         [strongSelf2 dismissViewControllerAnimated:YES completion:nil];
                     }];
@@ -5266,7 +5108,7 @@ static void WQMVCheckForUpdateManually(void);
                             strongSelf2->_appA = nil;
                             strongSelf2->_appB = nil;
                             strongSelf2->_selectedFolders = @[];
-                            [strongSelf2.tableView reloadData];
+                            [strongSelf2 refreshHomeModel];
                         }
                         [strongSelf2 dismissViewControllerAnimated:YES completion:nil];
                     }];
@@ -5624,7 +5466,7 @@ static void WQMVCheckForUpdateManually(void);
 // The check runs on every cold start and from the main screen's 检查更新
 // entry. The prompt is a foreground card only. Tapping 今日不再提示
 // mutes the prompt for the rest of the day (device-local date).
-static NSString *const kWQMVUpdateCheckURLString = @"https://api.github.com/repos/xqwzka/wq-move/releases/latest";
+static NSString *const kWQMVUpdateCheckURLString = @"https://api.github.com/repos/awoaixxx/wq-move/releases/latest";
 static NSString *const kWQMVUpdateMutedDateKey = @"WQMVUpdateMutedDate";
 
 // Numeric component comparison: 1.10 > 1.2, 1.1 == 1.1.0.
