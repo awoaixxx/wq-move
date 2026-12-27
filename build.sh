@@ -59,9 +59,10 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fmodules-cache-path="$OUT/ModuleCache" -arch arm64 \
     -miphoneos-version-min="$MINIMUM_IOS_VERSION" \
     -isysroot "$SDK" -Wall -Wextra -Werror -O2 \
-    -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers \
-    WQCore.m WQAccess.m WQLocalization.m WQLaunchServices.m WQUI.m WQMVTransfer.m main.m -lsqlite3 -lz -o "$APP/WQMove"
+    -framework UIKit -framework Foundation -framework Security -framework UniformTypeIdentifiers -framework ImageIO \
+    WQCore.m WQAccess.m WQScanTask.m WQLocalization.m WQLaunchServices.m WQUI.m WQTheme.m WQHotdog.m WQMVTransfer.m main.m -lsqlite3 -lz -o "$APP/WQMove"
 cp Info.plist "$APP/Info.plist"
+cp -R zh-Hans.lproj en.lproj "$APP/"
 cp icons/AppIcon*.png "$APP/"
 cp icons/Footer*.png "$APP/"
 plutil -convert binary1 "$APP/Info.plist"

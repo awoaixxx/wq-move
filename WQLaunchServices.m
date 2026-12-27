@@ -4,13 +4,28 @@
 //  GPL-3.0-or-later.
 //
 
+#import <CommonCrypto/CommonDigest.h>
 #import "WQLaunchServices.h"
+#import "WQCore.h"
 #include <sys/sysctl.h>
 #import "WQLocalization.h"
+
+WQ_DEFINE_LOCK(wq_ls_layout_cache_lock)
+
+// A path as the store writes it, in the form lookups use: no trailing slash
+// (iOS 26 stores one) and /private/var instead of /var. nil stays nil.
+static NSString *wq_ls_clean_path(NSString *path)
+{
+    if ([path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
+    if ([path hasPrefix:@"/var/"]) path = [@"/private" stringByAppendingString:path];
+    return path;
+}
+WQ_DEFINE_LOCK(wq_ls_summary_lock)
 #import "WQAccess.h"
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <objc/message.h>
 
 #pragma mark - App names from the LaunchServices database
 
@@ -181,11 +196,34 @@ static NSString *wq_find_ls_store(BOOL *searched)
             [NSUserDefaults.standardUserDefaults setObject:bestPath forKey:kWQLSStoreKey];
     }
 
+    // On iOS 18/17 worse_query is unavailable, so hotd0g lists lsd's daemon
+    // folders directly (no full id scan). lsd rewrites the store on installs
+    // and updates; looking at its Caches folder now gives names on the first
+    // launch instead of after a multi-hour scan.
+    BOOL searchedDaemons = NO;
+    if (!wq_ls_test_daemon_search && !wq_worse_query_available()) {
+        NSArray<NSString *> *daemons = wq_enumerate(@"/private/var/mobile/Containers/Data/InternalDaemon", 0, nil, nil);
+        if (daemons) {
+            searchedDaemons = YES;
+            for (NSString *container in daemons) {
+                NSString *caches = [container stringByAppendingPathComponent:@"Library/Caches"];
+                NSArray<NSString *> *items = wq_list(caches, NULL);
+                for (NSString *name in [items sortedArrayUsingSelector:@selector(compare:)]) {
+                    if (![name hasPrefix:@"com.apple.LaunchServices-"] || ![name hasSuffix:@".csstore"]) continue;
+                    wq_ls_consider_candidate([caches stringByAppendingPathComponent:name], &bestPath, &best, seen);
+                }
+            }
+        }
+    }
+
     // Listing the daemon containers is a full id scan (minutes, and it asks
     // first); the database is found by the container scan among the newest
     // ids and remembered, so names only use the remembered location.
     if (!wq_ls_test_daemon_search) {
-        if (searched) *searched = bestPath != nil;
+        // A search that ran and found nothing counts as searched: reporting
+        // it as "not searched" repeated the whole search every 32 seconds on
+        // a device that has no readable store (iOS 15).
+        if (searched) *searched = bestPath != nil || searchedDaemons;
         return bestPath;
     }
     NSArray *daemons = wq_enumerate(@"/private/var/mobile/Containers/Data/InternalDaemon", 0, nil, nil);
@@ -240,9 +278,48 @@ static const WQLSLayout kWQLSLayouts[] = {
     { "27.3b", 0x25c, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x134, 0x04, 0x58 },
     { "27.3c", 0x25c, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x0f0, 0x00, 0x6c },
     { "27.3d", 0x25c, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x0f0, 0x04, 0x6c },
+    // iOS 27.3 release (24C69): app records grew to 0x260 bytes, with every
+    // field where 27.2 has it (.app path +0x00, id +0x0c, container +0x6c,
+    // name +0x70, display name +0x78). Confirmed on an iPhone 16 Pro Max:
+    // "27.3s", 0xf4-byte plugin records with the id at +0x0c and the
+    // container at +0x6c, mapped 1659 of 1660 container folders. The store
+    // also has 0x134-byte records (id +0x04, container +0x58) and the other
+    // 0xf4 id position; those stay as fallbacks for other 27.3 builds.
+    { "27.3s", 0x260, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x0f4, 0x0c, 0x6c },
+    { "27.3r", 0x260, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x134, 0x04, 0x58 },
+    { "27.3t", 0x260, 0x0c, 0x6c, 0x70, 0x78, 0x00, 0x0f4, 0x04, 0x6c },
+    // iOS 18.5 (22F76, worked out from the store on an iPhone 16 Pro Max):
+    // 0x230-byte app records (bundle id +0x0c, container +0x60, a name
+    // matching Apple's apps at +0x6c) and 0xec-byte plugin records (bundle id
+    // +0x0c, container +0x60). A separate display name field isn't known, so
+    // the name is used for both; the .app path is assumed at +0x00 as on 26
+    // and 27 (only .app paths are taken from it).
+    { "18.5",  0x230, 0x0c, 0x60, 0x6c, 0x6c, 0x00, 0x0ec, 0x0c, 0x60 },
+    // iOS 16.4 (20E247, worked out on an iPhone 14 Pro Max): the same
+    // fields as 18.5 in shorter records, 0x21c bytes for apps and 0xe8 for
+    // plugins.
+    { "16.4",  0x21c, 0x0c, 0x60, 0x6c, 0x6c, 0x00, 0x0e8, 0x0c, 0x60 },
+    // iOS 17.3.1 (21D61, worked out on an iPhone 15 Pro Max): the same
+    // fields again, 0x228-byte app records and 0xe8-byte plugin records.
+    { "17.3",  0x228, 0x0c, 0x60, 0x6c, 0x6c, 0x00, 0x0e8, 0x0c, 0x60 },
+    // iPadOS 17.7.11 (21H461, worked out on an iPad): 0x22c-byte app
+    // records, plugin records as on 16.4 and 17.3.
+    { "17.7",  0x22c, 0x0c, 0x60, 0x6c, 0x6c, 0x00, 0x0e8, 0x0c, 0x60 },
 };
 static const size_t kWQLSLayoutCount = sizeof(kWQLSLayouts) / sizeof(kWQLSLayouts[0]);
-static const size_t kWQLSMaxRecordSize = 0x25c;
+static const size_t kWQLSMaxRecordSize = 0x260;
+
+// iOS 26 has a second extension record, 0xe8 bytes, with the container where
+// the app records of the same release have it (the layout hints of 26.5 and
+// 26.7.1). The 0x104-byte ones alone left out 307 extension folders on 26.7.1
+// and 260 on 26.6.2. On 26.7.1 its bundle id is at 0x0c, which brought the
+// folders with an id from 1,162 of 1,470 to 1,471 of 1,472. Other releases may
+// differ, so each offset is tried and checked, see wq_ls_fill_extensions.
+static const uint32_t kWQLSExtraAppSize = 0x23c, kWQLSExtraSize = 0xe8;
+static const uint32_t kWQLSExtraIDs[] = { 0x04, 0x0c, 0x00, 0x08, 0x10 };
+enum { kWQLSExtraIDCount = sizeof(kWQLSExtraIDs) / sizeof(kWQLSExtraIDs[0]) };
+// One such record: its possible ids, and the container at +0x60 and +0x64.
+typedef struct { uint32_t ids[kWQLSExtraIDCount], container60, container64; } WQLSExtraRecord;
 
 static uint32_t wq_rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -398,6 +475,29 @@ static NSMutableData *wq_ls_container_path_refs(const uint8_t *b, size_t n)
     return refData;
 }
 
+// The distinct data container folders the store names, read from the path
+// strings themselves (so independent of any layout and of which strings a
+// layout decoded): many paths are stored more than once.
+static NSSet<NSString *> *wq_ls_container_folders(const uint8_t *b, size_t n)
+{
+    NSMutableSet<NSString *> *folders = [NSMutableSet new];
+    static const char needle[] = "/var/mobile/Containers/Data/";
+    const size_t needleLen = sizeof(needle) - 1;
+    const uint8_t *cursor = b, *end = b + n;
+    while (cursor < end && folders.count < 20000) {
+        const uint8_t *hit = memmem(cursor, (size_t)(end - cursor), needle, needleLen);
+        if (!hit) break;
+        cursor = hit + needleLen;
+        const uint8_t *start = hit;
+        if ((size_t)(hit - b) >= 8 && memcmp(hit - 8, "/private", 8) == 0) start = hit - 8;
+        size_t o = (size_t)(start - b);
+        if (o < 8 || o % 4) continue;
+        NSString *path = wq_ls_clean_path(wq_cs_string(b, n, o - 8));
+        if (path && wq_is_data_container_path(path)) [folders addObject:path];
+    }
+    return folders;
+}
+
 // The layout hint is diagnostics only: it must stay cheap whatever the store
 // holds (a malformed one can repeat path references everywhere).
 static const NSUInteger kWQLSMaxVoteMatches = 32768;       // references examined
@@ -443,15 +543,22 @@ NSUInteger wq_ls_test_layout_vote_steps(NSData *data, BOOL *cutOff, NSUInteger *
 }
 #endif
 
+// `folders` is the number of distinct container folders the paths name, or
+// 0 when unknown: the store keeps several copies of many paths (on iOS 26 in
+// two tables and with or without a trailing slash), so 1157 "of 1470 paths"
+// on 26.7.1 was 1159 of 1194 folders.
 static void wq_ls_log_summary(const uint8_t *b, size_t n, NSData *refData, NSString *layout, NSUInteger bundleRecords,
-                              NSUInteger pluginRecords, NSUInteger names, NSUInteger mapped)
+                              NSUInteger pluginRecords, NSUInteger names, NSUInteger mapped, NSUInteger folders)
 {
     NSUInteger pathCount = refData.length / sizeof(uint32_t);
     const uint32_t *refs = refData.bytes;
-    wq_log(@"names: store %.1f MB, layout %@: %lu bundle and %lu plugin records, %lu names, %lu of %lu container paths mapped",
+    NSUInteger total = folders ?: pathCount;
+    wq_log(@"names: store %.1f MB, layout %@: %lu bundle and %lu plugin records, %lu names, %lu of %lu container %@ mapped",
            n / 1048576.0, layout, (unsigned long)bundleRecords, (unsigned long)pluginRecords, (unsigned long)names,
-           (unsigned long)mapped, (unsigned long)pathCount);
-    if (!pathCount || mapped * 2 >= pathCount) return;
+           (unsigned long)mapped, (unsigned long)total, folders ? @"folders" : @"paths");
+    // The hint also for a layout that maps most but not all of them, where a
+    // second record type may be missing.
+    if (!total || mapped * 20 >= total * 19) return;
 
     BOOL cutOff = NO;
     NSCountedSet<NSNumber *> *votes = wq_ls_layout_votes(b, n, refs, pathCount, NULL, &cutOff);
@@ -498,6 +605,28 @@ BOOL wq_ls_test_known_layouts_off;
 static BOOL wq_ls_auto_layout_compute(const uint8_t *b, size_t n, size_t heap, NSData *pathRefs,
                                       NSDictionary **containersOut, NSDictionary **displayOut, NSString **description);
 
+// The layout cache's key: a digest of the whole store, so a change anywhere
+// (not only in its first and last 64 KB) is a new store. Hashing takes
+// milliseconds against the seconds the layout takes.
+#ifndef WQ_LS_TESTING
+static
+#endif
+NSData *wq_ls_store_key(const uint8_t *b, size_t n, size_t heap)
+{
+    NSMutableData *key = [NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX sha;
+    CC_SHA256_Init(&sha);
+    CC_SHA256_Update(&sha, &n, (CC_LONG)sizeof(n));
+    CC_SHA256_Update(&sha, &heap, (CC_LONG)sizeof(heap));
+    for (size_t at = 0; at < n; ) {
+        size_t part = MIN(n - at, (size_t)(1u << 30));
+        CC_SHA256_Update(&sha, b + at, (CC_LONG)part);
+        at += part;
+    }
+    CC_SHA256_Final(key.mutableBytes, &sha);
+    return key;
+}
+
 static BOOL wq_ls_auto_layout(const uint8_t *b, size_t n, size_t heap, NSData *pathRefs,
                               NSDictionary **containersOut, NSDictionary **displayOut, NSString **description)
 {
@@ -505,10 +634,8 @@ static BOOL wq_ls_auto_layout(const uint8_t *b, size_t n, size_t heap, NSData *p
     // (a few seconds on a phone) is done once per store contents.
     static NSData *cachedKey;
     static NSDictionary *cachedResult;
-    NSMutableData *key = [NSMutableData dataWithBytes:&n length:sizeof(n)];
-    [key appendBytes:b length:MIN(n, (size_t)65536)];
-    if (n > 65536) [key appendBytes:b + n - 65536 length:65536];
-    @synchronized (NSObject.class) {
+    NSData *key = wq_ls_store_key(b, n, heap);
+    @synchronized (wq_ls_layout_cache_lock()) {
         if ([cachedKey isEqualToData:key]) {
             if (![cachedResult[@"ok"] boolValue]) return NO;
             if (containersOut) *containersOut = cachedResult[@"containers"];
@@ -520,7 +647,7 @@ static BOOL wq_ls_auto_layout(const uint8_t *b, size_t n, size_t heap, NSData *p
     NSDictionary *computedContainers = nil, *computedDisplay = nil;
     NSString *computedDescription = nil;
     BOOL ok = wq_ls_auto_layout_compute(b, n, heap, pathRefs, &computedContainers, &computedDisplay, &computedDescription);
-    @synchronized (NSObject.class) {
+    @synchronized (wq_ls_layout_cache_lock()) {
         cachedKey = key;
         cachedResult = ok ? @{ @"ok": @YES, @"containers": computedContainers, @"display": computedDisplay,
                                @"description": computedDescription } : @{ @"ok": @NO };
@@ -645,8 +772,7 @@ static BOOL wq_ls_auto_layout_compute(const uint8_t *b, size_t n, size_t heap, N
     NSString *(^pathFor)(uint32_t) = ^NSString *(uint32_t ref) {
         id path = paths[@(ref >> 2)];
         if (![path isKindOfClass:NSString.class]) return nil;
-        NSString *clean = [path hasSuffix:@"/"] ? [path substringToIndex:[path length] - 1] : path;
-        if ([clean hasPrefix:@"/var/"]) clean = [@"/private" stringByAppendingString:clean];
+        NSString *clean = wq_ls_clean_path(path);
         return wq_is_data_container_path(clean) ? clean : nil;
     };
     // Container -> bundle id for one record type and bundle id offset.
@@ -784,8 +910,7 @@ static BOOL wq_ls_auto_layout_compute(const uint8_t *b, size_t n, size_t heap, N
     NSMutableDictionary<NSString *, id> *listed = [NSMutableDictionary new];
     for (id path in paths.allValues) {
         if (![path isKindOfClass:NSString.class]) continue;
-        NSString *clean = [path hasSuffix:@"/"] ? [path substringToIndex:[path length] - 1] : path;
-        if ([clean hasPrefix:@"/var/"]) clean = [@"/private" stringByAppendingString:clean];
+        NSString *clean = wq_ls_clean_path(path);
         if (wq_is_data_container_path(clean)) listed[clean] = NSNull.null;
     }
     if (containersOut) *containersOut = [listed copy];
@@ -796,6 +921,64 @@ static BOOL wq_ls_auto_layout_compute(const uint8_t *b, size_t n, size_t heap, N
                                       (unsigned long)pathCount, (unsigned long)display.count];
     return YES;
 }
+
+// Adds the extension folders `containers` lacks from the second record type of
+// iOS 26. Another field of it may hold something that looks like a bundle id
+// (an extension point), so an offset counts only when its ids agree with the
+// ones already known, for at least 98% of the folders both name and at least
+// 20 of them. A folder that has an id keeps it.
+static NSDictionary *wq_ls_fill_extensions(NSDictionary *containers, NSData *extras, BOOL at64, NSDictionary *strings,
+                                           NSString *(^pathFor)(uint32_t), NSString **note)
+{
+    const WQLSExtraRecord *extra = extras.bytes;
+    NSUInteger count = extras.length / sizeof(WQLSExtraRecord);
+    NSDictionary *best = nil;
+    NSUInteger bestSame = 0, bestShared = 0, closestSame = 0, closestShared = 0;
+    int bestID = 0;
+    for (int k = 0; k < kWQLSExtraIDCount; k++) {
+        NSMutableDictionary<NSString *, id> *found = [NSMutableDictionary new];
+        for (NSUInteger i = 0; i < count; i++) {
+            uint32_t ref = at64 ? extra[i].container64 : extra[i].container60;
+            NSString *bid = extra[i].ids[k] ? strings[@(extra[i].ids[k] >> 2)] : nil;
+            if (!ref || !wq_looks_like_bundle_id(bid)) continue;
+            NSString *path = wq_ls_clean_path(pathFor(ref));
+            if (!wq_is_data_container_path(path) || ![path containsString:@"/Data/PluginKitPlugin/"]) continue;
+            // Two ids for one folder: left out, as in the known layouts.
+            id known = found[path];
+            if (!known) found[path] = bid;
+            else if (![known isEqual:bid]) found[path] = NSNull.null;
+        }
+        NSMutableDictionary *added = [NSMutableDictionary new];
+        NSUInteger shared = 0, same = 0;
+        for (NSString *path in found) {
+            id bid = found[path];
+            if (bid == NSNull.null) continue;
+            NSString *known = containers[path];
+            if (!known) added[path] = bid;
+            else { shared++; if ([known isEqual:bid]) same++; }
+        }
+        if (same > closestSame) { closestSame = same; closestShared = shared; }
+        if (shared < 20 || same * 100 < shared * 98 || added.count <= best.count) continue;
+        best = added;
+        bestID = k;
+        bestSame = same;
+        bestShared = shared;
+    }
+    if (!best.count) {
+        if (note) *note = [NSString stringWithFormat:@"the second extension record type (%lu records) isn't used: at best %lu of %lu ids agree",
+                           (unsigned long)count, (unsigned long)closestSame, (unsigned long)closestShared];
+        return containers;
+    }
+    if (note) *note = [NSString stringWithFormat:@"%lu more extension folders from a second record type (id at 0x%x; %lu of %lu known ids agree)",
+                       (unsigned long)best.count, kWQLSExtraIDs[bestID], (unsigned long)bestSame, (unsigned long)bestShared];
+    NSMutableDictionary *all = [containers mutableCopy];
+    [all addEntriesFromDictionary:best];
+    return all;
+}
+
+// In the bundle path table, under a key no bundle id can have: bundle id ->
+// the further .app paths its other records name (earlier installs).
+static NSString *const kWQLSOtherBundlePathsKey = @"\nother";
 
 static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
                               NSDictionary **bundleNameOut, NSDictionary **containersOut,
@@ -834,9 +1017,19 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
     }
 
     BOOL tooManyRecords = NO;
+    NSMutableData *extras = [NSMutableData new];   // WQLSExtraRecord
     for (size_t o = 0; o + 8 + kWQLSMaxRecordSize <= n && !tooManyRecords; o += 4) {
         uint32_t size = wq_rd32(b + o + 4);
         const uint8_t *u = b + o + 8;
+        if (size == kWQLSExtraSize && extras.length / sizeof(WQLSExtraRecord) < kWQLSMaxBundleRecords) {
+            uint32_t (^ref)(uint32_t) = ^uint32_t(uint32_t offset) {
+                uint32_t v = wq_rd32(u + offset);
+                return (v & 3) || (v >> 2) >= kIDs ? 0 : v;
+            };
+            WQLSExtraRecord e = { .container60 = ref(0x60), .container64 = ref(0x64) };
+            for (int i = 0; i < kWQLSExtraIDCount; i++) e.ids[i] = ref(kWQLSExtraIDs[i]);
+            if (e.container60 || e.container64) [extras appendBytes:&e length:sizeof(e)];
+        }
         for (size_t l = 0; l < kWQLSLayoutCount; l++) {
             const WQLSLayout *L = &kWQLSLayouts[l];
             if (size == L->pluginSize) {
@@ -869,6 +1062,19 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
         free(inHeap);
         wq_log(@"names: LaunchServices store exceeds record limit");
         return NO;
+    }
+
+    // iOS 16 and 17 have records of that size too: only next to iOS 26 app
+    // records are their strings read.
+    BOOL extraApps = NO;
+    for (size_t l = 0; l < kWQLSLayoutCount; l++)
+        if (kWQLSLayouts[l].bundleSize == kWQLSExtraAppSize && layoutRecs[l].length) extraApps = YES;
+    if (!extraApps) extras.length = 0;
+    const WQLSExtraRecord *extra = extras.bytes;
+    for (NSUInteger i = 0; i < extras.length / sizeof(WQLSExtraRecord); i++) {
+        for (int k = 0; k < kWQLSExtraIDCount; k++) need[(extra[i].ids[k] >> 2) / 8] |= 1 << ((extra[i].ids[k] >> 2) % 8);
+        need[(extra[i].container60 >> 2) / 8] |= 1 << ((extra[i].container60 >> 2) % 8);
+        need[(extra[i].container64 >> 2) / 8] |= 1 << ((extra[i].container64 >> 2) % 8);
     }
 
     // Pass 2: the strings, preferring copies inside the string table. On
@@ -920,7 +1126,7 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
     }
     if (!anyRecords) {
         NSData *refs = wq_ls_container_path_refs(b, n);
-        wq_ls_log_summary(b, n, refs, @"none", 0, anyPlugins, 0, 0);
+        wq_ls_log_summary(b, n, refs, @"none", 0, anyPlugins, 0, 0, 0);
         NSDictionary *autoContainers = nil, *autoDisplay = nil;
         NSString *autoDescription = nil;
         if (wq_ls_auto_layout(b, n, heap, refs, &autoContainers, &autoDisplay, &autoDescription)) {
@@ -953,8 +1159,7 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
         void (^claim)(NSString *, NSString *, NSString *) = ^(NSString *path, NSString *bid, NSString *kind) {
             // iOS 26 stores container paths with a trailing slash; lookups
             // use the /private/var form without one.
-            if ([path hasSuffix:@"/"]) path = [path substringToIndex:path.length - 1];
-            if ([path hasPrefix:@"/var/"]) path = [@"/private" stringByAppendingString:path];
+            path = wq_ls_clean_path(path);
             if (!wq_is_data_container_path(path) || !wq_looks_like_bundle_id(bid) || ![path containsString:kind]) return;
             id known = layoutContainers[path];
             if (!known) layoutContainers[path] = bid;
@@ -968,18 +1173,38 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
         for (NSUInteger i = 0; i < recs.length / sizeof(uint32_t); i += 5) {
             NSString *bid = strings[@(r[i] >> 2)];
             if (!wq_looks_like_bundle_id(bid)) continue;
-            if (r[i + 3] && !(r[i + 3] & 3)) claim(pathFor(r[i + 3]), bid, @"/Data/Application/");
-            NSString *nm = (r[i + 1] & 3) ? nil : strings[@(r[i + 1] >> 2)];
-            NSString *dn = (r[i + 2] & 3) ? nil : strings[@(r[i + 2] >> 2)];
+            NSString *container = (r[i + 3] && !(r[i + 3] & 3)) ? pathFor(r[i + 3]) : nil;
+            if (container) claim(container, bid, @"/Data/Application/");
+            id appPath = (r[i + 4] && !(r[i + 4] & 3)) ? appPathStrings[@(r[i + 4] >> 2)] : nil;
+            // Names only from real app records: ones that point at the app's
+            // data container or its .app bundle. Other records of the same
+            // size carry an app's id too (the document types it opens), with
+            // a localized type name where the app name would be: on iOS 26.5
+            // UC Browser became "셸 스크립트" (shell script).
+            NSString *cleanContainer = [container isKindOfClass:NSString.class] ? container : nil;
+            cleanContainer = wq_ls_clean_path(cleanContainer);
+            BOOL appRecord = (cleanContainer && wq_is_data_container_path(cleanContainer) &&
+                              [cleanContainer containsString:@"/Data/Application/"]) ||
+                             ([appPath isKindOfClass:NSString.class] &&
+                              [[[appPath hasSuffix:@"/"] ? [appPath substringToIndex:[appPath length] - 1] : appPath pathExtension] isEqualToString:@"app"]);
+            NSString *nm = (r[i + 1] & 3) || !appRecord ? nil : strings[@(r[i + 1] >> 2)];
+            NSString *dn = (r[i + 2] & 3) || !appRecord ? nil : strings[@(r[i + 2] >> 2)];
             NSString *safeDisplay = wq_safe_name(dn);
             NSString *safeBundleName = wq_safe_name(nm);
             if (safeDisplay && !layoutDisplay[bid]) layoutDisplay[bid] = safeDisplay;
             if (safeBundleName && !layoutBundleName[bid]) layoutBundleName[bid] = safeBundleName;
-            id appPath = (r[i + 4] && !(r[i + 4] & 3)) ? appPathStrings[@(r[i + 4] >> 2)] : nil;
-            if ([appPath isKindOfClass:NSString.class] && !layoutBundlePaths[bid]) {
-                NSString *clean = [appPath hasSuffix:@"/"] ? [appPath substringToIndex:[appPath length] - 1] : appPath;
-                if ([clean hasPrefix:@"/var/"]) clean = [@"/private" stringByAppendingString:clean];
-                layoutBundlePaths[bid] = clean;
+            if ([appPath isKindOfClass:NSString.class]) {
+                NSString *clean = wq_ls_clean_path(appPath);
+                if (!layoutBundlePaths[bid]) layoutBundlePaths[bid] = clean;
+                else if (clean.length && ![layoutBundlePaths[bid] isEqual:clean]) {
+                    // The database keeps records of earlier installs: the
+                    // other bundles an id names, for wq_bundle_path_for_id.
+                    NSMutableDictionary *others = layoutBundlePaths[kWQLSOtherBundlePathsKey];
+                    if (!others) layoutBundlePaths[kWQLSOtherBundlePathsKey] = others = [NSMutableDictionary new];
+                    NSMutableArray *list = others[bid];
+                    if (!list) others[bid] = list = [NSMutableArray new];
+                    if (list.count < 8 && ![list containsObject:clean]) [list addObject:clean];
+                }
             }
         }
         for (NSString *path in layoutContainers.allKeys)
@@ -993,6 +1218,9 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
             chosen = l;
         }
     }
+    NSString *extraNote = nil;
+    if (kWQLSLayouts[chosen].bundleSize == kWQLSExtraAppSize && extras.length)
+        containers = wq_ls_fill_extensions(containers, extras, kWQLSLayouts[chosen].container == 0x64, strings, pathFor, &extraNote);
     // A few Apple apps' names, to check the name fields of a new layout.
     NSMutableArray *samples = [NSMutableArray new];
     for (NSString *bid in @[@"com.apple.mobilesafari", @"com.apple.Preferences", @"com.apple.camera", @"com.apple.mobilenotes"]) {
@@ -1005,19 +1233,49 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
     NSString *summary = [NSString stringWithFormat:@"%zu %zu %lu %lu", n, chosen, (unsigned long)display.count,
                          (unsigned long)containers.count];
     BOOL newSummary;
-    @synchronized (NSObject.class) {
+    @synchronized (wq_ls_summary_lock()) {
         newSummary = ![summary isEqualToString:lastSummary];
         if (newSummary) lastSummary = summary;
     }
     if (newSummary && samples.count) wq_log(@"names: sample: %@", [samples componentsJoinedByString:@", "]);
     NSData *pathRefs = wq_ls_container_path_refs(b, n);
-    if (newSummary) wq_ls_log_summary(b, n, pathRefs, @(kWQLSLayouts[chosen].label), layoutRecs[chosen].length / (5 * sizeof(uint32_t)),
-                      layoutPlugins[chosen].length / (2 * sizeof(uint32_t)), display.count, containers.count);
+    // Distinct folders, and which kind the chosen layout leaves out (counts
+    // only, no paths), for the Log and for the check below.
+    NSUInteger folders = 0, missedApps = 0, missedPlugins = 0, missedOther = 0, appFolders = 0;
+    for (NSString *p in wq_ls_container_folders(b, n)) {
+        folders++;
+        BOOL app = [p containsString:@"/Data/Application/"];
+        if (app) appFolders++;
+        if (containers[p]) continue;
+        if (app) missedApps++;
+        else if ([p containsString:@"/Data/PluginKitPlugin/"]) missedPlugins++;
+        else missedOther++;
+    }
+    if (newSummary) {
+        wq_ls_log_summary(b, n, pathRefs, @(kWQLSLayouts[chosen].label), layoutRecs[chosen].length / (5 * sizeof(uint32_t)),
+                          layoutPlugins[chosen].length / (2 * sizeof(uint32_t)), display.count, containers.count, folders);
+        if (extraNote) wq_log(@"names: %@", extraNote);
+    }
     // A layout that maps only a small part of the container paths in the store
     // is the wrong one (its names are wrong too): don't use the store at all,
     // so the app list falls back to the scan instead of showing a few apps.
-    NSUInteger storePaths = pathRefs.length / sizeof(uint32_t);
-    BOOL knownFails = storePaths >= 20 && containers.count * 2 < storePaths;
+    // Distinct folders on both sides: the store names one folder in several
+    // records, so its raw path count made a full mapping look like half
+    // (review Dec 19).
+    BOOL knownFails = folders >= 20 && containers.count * 2 < folders;
+    // Nor one that matches plugin folders but not a single app folder: a
+    // release whose plugin records share their size with a known one and
+    // whose app records don't (iPadOS 17.7.11 took 16.4's 0xe8 plugin records,
+    // 648 of 881 folders, and found no app and no name).
+    if (!knownFails && appFolders >= 10 && missedApps == appFolders) {
+        knownFails = YES;
+        if (newSummary)
+            wq_log(@"names: layout %s matches no app folder (%lu in the store); not used", kWQLSLayouts[chosen].label,
+                   (unsigned long)appFolders);
+    }
+    if (newSummary && !knownFails && folders && containers.count * 20 < folders * 19)
+        wq_log(@"names: layout %s leaves out %lu app, %lu plugin and %lu other container folders",
+               kWQLSLayouts[chosen].label, (unsigned long)missedApps, (unsigned long)missedPlugins, (unsigned long)missedOther);
 #ifdef WQ_LS_TESTING
     if (wq_ls_test_known_layouts_off) knownFails = YES;
 #endif
@@ -1034,8 +1292,8 @@ static BOOL wq_parse_ls_store(NSData *data, NSDictionary **displayOut,
             return YES;
         }
         if (newSummary)
-            wq_log(@"names: layout %s maps only %lu of %lu container paths; this iOS version's database layout isn't known, so it isn't used",
-                   kWQLSLayouts[chosen].label, (unsigned long)containers.count, (unsigned long)storePaths);
+            wq_log(@"names: layout %s maps only %lu of %lu container folders; this iOS version's database layout isn't known, so it isn't used",
+                   kWQLSLayouts[chosen].label, (unsigned long)containers.count, (unsigned long)folders);
         return NO;
     }
     if (bundlePathsOut) *bundlePathsOut = [bundlePaths copy];
@@ -1050,6 +1308,7 @@ static NSDictionary *gLSBundleName;
 static NSDictionary *gLSContainers;
 static NSDictionary *gLSBundlePaths;
 static NSArray<NSString *> *gLSAllPaths;   // containers and app groups, for the container scan
+static NSDictionary<NSString *, NSString *> *gLSGroupIDs;   // group folder -> group id
 static NSString *gLSStorePath;
 static NSDictionary *gLSStoreSignature;
 static BOOL gLSLoaded;
@@ -1064,6 +1323,7 @@ static void wq_ls_clear_snapshot_if_changed(BOOL changed)
     gLSContainers = nil;
     gLSBundlePaths = nil;
     gLSAllPaths = nil;
+    gLSGroupIDs = nil;
     gLSStorePath = nil;
     gLSStoreSignature = nil;
     gLSLoaded = NO;
@@ -1078,21 +1338,144 @@ static void wq_ls_note_failure(NSTimeInterval now, NSString *reason)
     if (reason) wq_log(@"names: %@; retrying in %.0f s", reason, delay);
 }
 
-// Every data container the store maps plus the group containers of the
-// installed apps (not mapped to an owner; the list only needs them).
-static NSArray<NSString *> *wq_ls_all_paths(NSData *data, NSDictionary *containers)
+static NSString *const kWQGroupRoot = @"/private/var/mobile/Containers/Shared/AppGroup/";
+
+static uint64_t wq_be(const uint8_t *p, NSUInteger n)
 {
-    NSMutableSet<NSString *> *all = [NSMutableSet setWithArray:containers.allKeys];
+    uint64_t v = 0;
+    for (NSUInteger i = 0; i < n; i++) v = v << 8 | p[i];
+    return v;
+}
+
+// Length of the binary plist starting at `start` (its trailer must end
+// exactly where the offset table says), or 0.
+static NSUInteger wq_bplist_length(const uint8_t *start, const uint8_t *end, NSUInteger minimum, NSUInteger limit)
+{
+    NSUInteger available = (NSUInteger)(end - start);
+    NSUInteger max = MIN(available, limit);
+    for (NSUInteger length = MAX(minimum, (NSUInteger)40); length <= max; length++) {
+        const uint8_t *t = start + length - 32;
+        if (t[0] | t[1] | t[2] | t[3] | t[4]) continue;
+        uint8_t offsetSize = t[6], refSize = t[7];
+        if (offsetSize < 1 || offsetSize > 8 || refSize < 1 || refSize > 8) continue;
+        uint64_t objects = wq_be(t + 8, 8), top = wq_be(t + 16, 8), table = wq_be(t + 24, 8);
+        if (objects == 0 || objects > 100000 || top >= objects || table < 8) continue;
+        if (table + objects * offsetSize + 32 != length) continue;
+        return length;
+    }
+    return 0;
+}
+
+static NSString *wq_group_key(NSString *path)
+{
+    if (![path isKindOfClass:NSString.class]) return nil;
+    NSString *p = path;
+    if ([p hasPrefix:@"/var/"]) p = [@"/private" stringByAppendingString:p];
+    while ([p hasSuffix:@"/"]) p = [p substringToIndex:p.length - 1];
+    if (![p hasPrefix:kWQGroupRoot]) return nil;
+    NSString *uuid = [p substringFromIndex:kWQGroupRoot.length];
+    if (uuid.length != 36 || ![[NSUUID alloc] initWithUUIDString:uuid]) return nil;
+    return [kWQGroupRoot stringByAppendingString:uuid.uppercaseString];
+}
+
+static BOOL wq_group_id_plausible(NSString *ident)
+{
+    if (![ident isKindOfClass:NSString.class] || ident.length < 3 || ident.length > 255) return NO;
+    if ([ident hasPrefix:@"."] || [ident hasSuffix:@"."] || [ident containsString:@"/"]) return NO;
+    return [ident containsString:@"."];
+}
+
+// Collects {id: group path} pairs anywhere in a parsed plist.
+static void wq_collect_group_pairs(id object, NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byPath, NSUInteger depth)
+{
+    if (depth > 6) return;
+    if ([object isKindOfClass:NSDictionary.class]) {
+        [(NSDictionary *)object enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *__unused stop) {
+            NSString *path = wq_group_key(value);
+            if (path && wq_group_id_plausible(key)) {
+                NSMutableSet *ids = byPath[path] ?: (byPath[path] = [NSMutableSet new]);
+                [ids addObject:key];
+            } else {
+                wq_collect_group_pairs(value, byPath, depth + 1);
+            }
+        }];
+    } else if ([object isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)object) wq_collect_group_pairs(item, byPath, depth + 1);
+    }
+}
+
+NSDictionary<NSString *, NSString *> *wq_ls_group_ids_from_store(NSData *data)
+{
     static const char needle[] = "/mobile/Containers/Shared/AppGroup/";
+    static const char magic[] = "bplist00";
     const uint8_t *bytes = data.bytes, *cursor = bytes, *end = bytes + data.length;
+    NSMutableIndexSet *parsed = [NSMutableIndexSet new];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *byPath = [NSMutableDictionary new];
     while (cursor < end) {
         const uint8_t *hit = memmem(cursor, (size_t)(end - cursor), needle, sizeof(needle) - 1);
         if (!hit) break;
         cursor = hit + sizeof(needle) - 1;
-        if ((size_t)(end - cursor) < 36) break;
-        NSString *uuid = [[NSString alloc] initWithBytes:cursor length:36 encoding:NSASCIIStringEncoding];
-        if (!uuid || ![[NSUUID alloc] initWithUUIDString:uuid]) continue;
-        [all addObject:[@"/private/var/mobile/Containers/Shared/AppGroup/" stringByAppendingString:uuid.uppercaseString]];
+        // The nearest plist header before the path (within 16 KB).
+        const uint8_t *from = hit - MIN((size_t)(hit - bytes), (size_t)16384), *start = NULL;
+        for (const uint8_t *p = hit - (sizeof(magic) - 1); p >= from; p--) {
+            if (memcmp(p, magic, sizeof(magic) - 1) == 0) { start = p; break; }
+            if (p == bytes) break;
+        }
+        if (!start) continue;
+        NSUInteger offset = (NSUInteger)(start - bytes);
+        if ([parsed containsIndex:offset]) continue;
+        [parsed addIndex:offset];
+        // A trailer-shaped run inside the plist can end it too early: then
+        // parsing fails and the next candidate length is tried.
+        NSUInteger minimum = (NSUInteger)(hit - start) + sizeof(needle);   // the path lies inside
+        for (int attempt = 0; attempt < 8; attempt++) {
+            NSUInteger length = wq_bplist_length(start, end, minimum, 65536);
+            if (!length) break;
+            NSData *slice = [NSData dataWithBytesNoCopy:(void *)start length:length freeWhenDone:NO];
+            id plist = [NSPropertyListSerialization propertyListWithData:slice options:0 format:NULL error:NULL];
+            if (plist) { wq_collect_group_pairs(plist, byPath, 0); break; }
+            minimum = length + 1;
+        }
+    }
+    NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary new];
+    for (NSString *path in byPath) if (byPath[path].count == 1) result[path] = byPath[path].anyObject;
+    return result;
+}
+
+// Every container path the store names: the data containers its records map
+// plus every other app, extension and group container path string in it.
+// Records whose container the parser can't pair with a bundle id (or that two
+// records claim) still name a real folder; leaving them out hid installed
+// apps (iOS 26.5: UC Browser missing from Apps). Those folders get their
+// label from the container itself (attributes, metadata plist).
+static NSArray<NSString *> *wq_ls_all_paths(NSData *data, NSDictionary *containers)
+{
+    NSMutableSet<NSString *> *all = [NSMutableSet setWithArray:containers.allKeys];
+    NSMutableSet<NSString *> *seen = [NSMutableSet new];   // case-insensitive: mapped keys keep the store's spelling
+    for (NSString *key in containers.allKeys) [seen addObject:key.uppercaseString];
+    static const char *const needles[] = {
+        "/mobile/Containers/Shared/AppGroup/",
+        "/mobile/Containers/Data/Application/",
+        "/mobile/Containers/Data/PluginKitPlugin/",
+    };
+    const uint8_t *bytes = data.bytes, *end = bytes + data.length;
+    for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        const char *needle = needles[i];
+        size_t needleLength = strlen(needle);
+        NSString *prefix = [@"/private/var" stringByAppendingString:@(needle)];
+        const uint8_t *cursor = bytes;
+        while (cursor < end) {
+            const uint8_t *hit = memmem(cursor, (size_t)(end - cursor), needle, needleLength);
+            if (!hit) break;
+            cursor = hit + needleLength;
+            if ((size_t)(end - cursor) < 36) break;
+            NSString *uuid = [[NSString alloc] initWithBytes:cursor length:36 encoding:NSASCIIStringEncoding];
+            if (!uuid || ![[NSUUID alloc] initWithUUIDString:uuid]) continue;
+            NSString *path = [prefix stringByAppendingString:uuid.uppercaseString];
+            if ([seen containsObject:path.uppercaseString]) continue;
+            [seen addObject:path.uppercaseString];
+            [all addObject:path];
+        }
     }
     return all.allObjects;
 }
@@ -1103,13 +1486,16 @@ static NSArray<NSString *> *wq_ls_all_paths(NSData *data, NSDictionary *containe
 // dictionaries are immutable copies, so readers see either the previous
 // snapshot or this one.
 static void wq_ls_publish_locked(NSString *path, const struct stat *st, NSDictionary *display, NSDictionary *bundleName,
-                                 NSDictionary *containers, NSDictionary *bundlePaths, NSArray<NSString *> *allPaths)
+                                 NSDictionary *containers, NSDictionary *bundlePaths, NSArray<NSString *> *allPaths,
+                                 NSDictionary<NSString *, NSString *> *groupIDs)
 {
     gLSDisplay = [display copy] ?: @{};
     gLSBundleName = [bundleName copy] ?: @{};
     gLSContainers = [containers copy] ?: @{};
     gLSBundlePaths = [bundlePaths copy] ?: @{};
     gLSAllPaths = [allPaths copy] ?: @[];
+    gLSGroupIDs = [groupIDs copy] ?: @{};
+    wq_log(@"names: %lu group folders identified from app records", (unsigned long)gLSGroupIDs.count);
     gLSStorePath = [path copy];
     gLSStoreSignature = [wq_ls_signature(st) copy];
     gLSLoaded = YES;
@@ -1119,16 +1505,30 @@ static void wq_ls_publish_locked(NSString *path, const struct stat *st, NSDictio
     [NSUserDefaults.standardUserDefaults removeObjectForKey:kWQLSMissKey];
 }
 
+// Try Again / pull to refresh: look for a newer store even though the one
+// in use hasn't changed, and ask LaunchServices again for ids it had no
+// name for (review Dec 19).
+static BOOL gLSForceDiscovery, gLSProxyMissesStale;
+
 static void wq_load_ls_names_locked(void)
 {
     NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
     BOOL currentChanged = NO;
-    if (gLSLoaded && gLSStorePath) {
+    BOOL force = gLSForceDiscovery;
+    gLSForceDiscovery = NO;
+    if (gLSLoaded && gLSStorePath && !force) {
+        // Looked at a moment ago: every name, bundle id and path lookup
+        // comes through here, and one Shortcuts app lookup alone opened and
+        // read the store some 1,600 times.
+        static NSTimeInterval validatedAt __attribute__((unused));
+#ifndef WQ_LS_TESTING   // the tests change the store and look at once
+        if (now >= validatedAt && now - validatedAt < 1.0) return;
+#endif
         struct stat current;
         if (wq_ls_candidate_info(gLSStorePath, &current)) {
             NSDictionary *signature = wq_ls_signature(&current);
             currentChanged = !wq_ls_signature_equal(signature, gLSStoreSignature);
-            if (!currentChanged) return;
+            if (!currentChanged) { validatedAt = now; return; }
         } else {
             currentChanged = YES;
         }
@@ -1172,6 +1572,7 @@ static void wq_load_ls_names_locked(void)
         !wq_ls_signature_equal(beforeSignature, gLSStoreSignature);
     if (gLSLoaded && [path isEqualToString:gLSStorePath] &&
         wq_ls_signature_equal(beforeSignature, gLSStoreSignature)) {
+        if (force) wq_log(@"names: refresh found no newer store than %@", path.lastPathComponent);
         gLSFailureCount = 0;
         gLSNextRetryAt = 0;
         return;
@@ -1192,7 +1593,8 @@ static void wq_load_ls_names_locked(void)
         wq_ls_note_failure(now, wq_ls_error(path, @"store rejected by bounded parser"));
         return;
     }
-    wq_ls_publish_locked(path, &before, display, bundleName, containers, bundlePaths, wq_ls_all_paths(data, containers));
+    wq_ls_publish_locked(path, &before, display, bundleName, containers, bundlePaths, wq_ls_all_paths(data, containers),
+                         wq_ls_group_ids_from_store(data));
 }
 
 // Apple's own apps and services: LaunchServices refuses this app on 27.x
@@ -1212,7 +1614,7 @@ static NSDictionary<NSString *, NSString *> *wq_builtin_names(void)
             @"com.apple.Health": @"Health", @"com.apple.Passbook": @"Wallet", @"com.apple.Preferences": @"Settings",
             @"com.apple.mobiletimer": @"Clock", @"com.apple.calculator": @"Calculator", @"com.apple.compass": @"Compass",
             @"com.apple.VoiceMemos": @"Voice Memos", @"com.apple.facetime": @"FaceTime", @"com.apple.MobileAddressBook": @"Contacts",
-            @"com.apple.DocumentsApp": @"Files", @"com.apple.findmy": @"Find My", @"com.apple.Home": @"Home",
+            @"com.apple.DocumentsApp": @"Files", @"com.apple.findmy": @"Find My", @"com.apple.Home": @"Home (Apple’s app)",
             @"com.apple.shortcuts": @"Shortcuts", @"com.apple.Translate": @"Translate", @"com.apple.Fitness": @"Fitness",
             @"com.apple.Bridge": @"Watch", @"com.apple.freeform": @"Freeform", @"com.apple.journal": @"Journal",
             @"com.apple.Passwords": @"Passwords", @"com.apple.measure": @"Measure", @"com.apple.Magnifier": @"Magnifier",
@@ -1279,10 +1681,16 @@ void wq_display_names_reset_miss(void)
         [NSUserDefaults.standardUserDefaults removeObjectForKey:kWQLSMissKey];
         gLSNextRetryAt = 0;
         gLSFailureCount = 0;
+        gLSForceDiscovery = YES;
+        gLSProxyMissesStale = YES;
     }
 }
 
 static NSString *const kWQBundleContainerRoot = @"/private/var/containers/Bundle/Application/";
+
+// The bundle containers named by an id's first record; the rest come from its
+// other records and are listed only while they exist.
+static NSSet<NSString *> *gLSBundleContainersFirst;
 
 // App bundle containers (<root>/<UUID>, holding Name.app) -> bundle id, built
 // from the bundle paths; rebuilt when a new database snapshot is published.
@@ -1292,19 +1700,32 @@ static NSDictionary<NSString *, NSString *> *wq_bundle_containers_locked(void)
     wq_load_ls_names_locked();
     if (map && source == gLSBundlePaths) return map;
     NSMutableDictionary *built = [NSMutableDictionary new];
+    // Every bundle an id names, the ones of its other records included.
+    NSMutableArray<NSArray *> *pairs = [NSMutableArray new];
+    NSMutableSet<NSString *> *firstRecord = [NSMutableSet new];
+    NSDictionary *others = gLSBundlePaths[kWQLSOtherBundlePathsKey];
     [gLSBundlePaths enumerateKeysAndObjectsUsingBlock:^(NSString *bid, NSString *path, BOOL *__unused stop) {
-        if (![bid isKindOfClass:NSString.class] || ![path isKindOfClass:NSString.class]) return;
+        if ([bid isKindOfClass:NSString.class] && [path isKindOfClass:NSString.class]) [pairs addObject:@[bid, path, @YES]];
+    }];
+    if ([others isKindOfClass:NSDictionary.class])
+        [others enumerateKeysAndObjectsUsingBlock:^(NSString *bid, NSArray *list, BOOL *__unused stop) {
+            for (NSString *path in list) [pairs addObject:@[bid, path]];
+        }];
+    for (NSArray *pair in pairs) {
+        NSString *bid = pair[0], *path = pair[1];
         NSString *app = path.stringByStandardizingPath;
         if ([app hasPrefix:@"/var/"]) app = [@"/private" stringByAppendingString:app];
-        if (![app hasPrefix:kWQBundleContainerRoot] || ![app.pathExtension isEqualToString:@"app"]) return;
+        if (![app hasPrefix:kWQBundleContainerRoot] || ![app.pathExtension isEqualToString:@"app"]) continue;
         NSString *container = app.stringByDeletingLastPathComponent;
         // Only <root>/<UUID>/Name.app: extensions and nested apps stay out.
         if (![container.stringByDeletingLastPathComponent isEqualToString:
-              [kWQBundleContainerRoot substringToIndex:kWQBundleContainerRoot.length - 1]]) return;
+              [kWQBundleContainerRoot substringToIndex:kWQBundleContainerRoot.length - 1]]) continue;
         if (!built[container] || bid.length < [built[container] length]) built[container] = bid;
-    }];
+        if (pair.count > 2) [firstRecord addObject:container];
+    }
     source = gLSBundlePaths;
     map = [built copy];
+    gLSBundleContainersFirst = [firstRecord copy];
     return map;
 }
 
@@ -1321,10 +1742,34 @@ NSString *wq_bundle_id_for_container(NSString *path)
     }
 }
 
+NSString *wq_group_id_for_container(NSString *path)
+{
+    NSString *key = wq_group_key(path);
+    if (!key) return nil;
+    @synchronized (wq_ls_lock()) {
+        wq_load_ls_names_locked();
+        NSString *ident = gLSGroupIDs[key];
+        return [ident isKindOfClass:NSString.class] ? ident : nil;
+    }
+}
+
+NSDictionary<NSString *, NSString *> *wq_ls_group_folders(void)
+{
+    @synchronized (wq_ls_lock()) {
+        return [gLSGroupIDs copy] ?: @{};
+    }
+}
+
 NSArray<NSString *> *wq_ls_bundle_containers(void)
 {
     @synchronized (wq_ls_lock()) {
-        return [wq_bundle_containers_locked().allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *list = [NSMutableArray new];
+        for (NSString *container in wq_bundle_containers_locked()) {
+            struct stat st;
+            if ([gLSBundleContainersFirst containsObject:container] || lstat(container.fileSystemRepresentation, &st) == 0)
+                [list addObject:container];
+        }
+        return [list sortedArrayUsingSelector:@selector(compare:)];
     }
 }
 
@@ -1336,11 +1781,58 @@ static NSString *wq_present_name(NSString *bundleID, NSString *name)
     return [bundleID hasPrefix:@"com.apple."] ? WQVerbatim(WQLocalized(name)) : WQVerbatim(name);
 }
 
+// iOS 15: lsd keeps its database under /private/var/containers, which hotd0g
+// doesn't reach, so the store is never found. LaunchServices still answers
+// -[LSApplicationProxy localizedName] per id (the same proxy hands out
+// icons), so names come from there. Private API: every call is guarded, and
+// answers (misses too) are cached. Used only while no store was found.
+static NSString *wq_ls_proxy_name_locked(NSString *bundleID)
+{
+    static NSMutableDictionary<NSString *, id> *cache;
+    static NSUInteger answered;
+    if (!cache) cache = [NSMutableDictionary new];
+    if (gLSProxyMissesStale) {
+        gLSProxyMissesStale = NO;
+        [cache removeObjectsForKeys:[cache allKeysForObject:NSNull.null]];
+    }
+    id cached = cache[bundleID];
+    if (cached) return cached == NSNull.null ? nil : cached;
+    NSString *name = nil;
+    Class cls = NSClassFromString(@"LSApplicationProxy");
+    SEL factory = NSSelectorFromString(@"applicationProxyForIdentifier:");
+    SEL nameSel = NSSelectorFromString(@"localizedName");
+    if (cls && [cls respondsToSelector:factory]) {
+        @try {
+            id proxy = ((id (*)(id, SEL, id))objc_msgSend)(cls, factory, bundleID);
+            id value = [proxy respondsToSelector:nameSel] ? ((id (*)(id, SEL))objc_msgSend)(proxy, nameSel) : nil;
+            if ([value isKindOfClass:NSString.class] && [value length] && ![value isEqualToString:bundleID])
+                name = wq_safe_name(value);
+        } @catch (NSException *__unused exception) {
+            name = nil;
+        }
+    }
+    cache[bundleID] = name.length ? name : NSNull.null;
+    if (name.length && answered++ == 0)
+        wq_log(@"names: no LaunchServices database; names come from LaunchServices itself (first: %@ = %@)", bundleID, name);
+    return name.length ? name : nil;
+}
+
+BOOL wq_display_name_from_system(NSString *bundleID)
+{
+    if (!bundleID) return NO;
+    @synchronized (wq_ls_lock()) {
+        wq_load_ls_names_locked();
+        if ([gLSDisplay[bundleID] length] || [gLSBundleName[bundleID] length]) return YES;
+        return !gLSStorePath.length && wq_ls_proxy_name_locked(bundleID).length > 0;
+    }
+}
+
 NSString *wq_display_name(NSString *bundleID)
 {
     if (!bundleID) return nil;
     @synchronized (wq_ls_lock()) {
         NSString *name = wq_known_name_locked(bundleID);
+        if (!name && !gLSStorePath.length) name = wq_ls_proxy_name_locked(bundleID);
         if (name) return wq_present_name(bundleID, name);
         // Unknown id: use the closest parent app (com.apple.news.widget -> News).
         NSArray *parts = [bundleID componentsSeparatedByString:@"."];
@@ -1383,10 +1875,11 @@ NSArray<NSString *> *wq_ls_container_paths(NSString *storeHint)
     NSDictionary *display = nil, *bundleName = nil, *containers = nil, *bundlePaths = nil;
     if (!wq_parse_ls_store(data, &display, &bundleName, &containers, &bundlePaths) || containers.count < 2) return nil;
     NSArray<NSString *> *all = wq_ls_all_paths(data, containers);
+    NSDictionary<NSString *, NSString *> *groupIDs = wq_ls_group_ids_from_store(data);
     // A hint (a newer store found by the scan) or a changed remembered store
     // replaces the loaded names and maps too, not only the remembered path.
     @synchronized (wq_ls_lock()) {
-        wq_ls_publish_locked(path, &before, display, bundleName, containers, bundlePaths, all);
+        wq_ls_publish_locked(path, &before, display, bundleName, containers, bundlePaths, all, groupIDs);
     }
     return all;
 }
@@ -1397,6 +1890,16 @@ NSString *wq_bundle_path_for_id(NSString *bundleID)
     @synchronized (wq_ls_lock()) {
         wq_load_ls_names_locked();
         NSString *path = gLSBundlePaths[bundleID];
-        return [path isKindOfClass:NSString.class] ? path : nil;
+        if (![path isKindOfClass:NSString.class]) return nil;
+        // The first record may be an earlier install's: the bundle that is
+        // still there is the app's (checking that it exists works even
+        // where reading a bundle is refused).
+        NSDictionary *others = gLSBundlePaths[kWQLSOtherBundlePathsKey];
+        NSArray *list = [others isKindOfClass:NSDictionary.class] ? others[bundleID] : nil;
+        struct stat st;
+        if (list.count && lstat(path.fileSystemRepresentation, &st) != 0 && errno == ENOENT)
+            for (NSString *other in list)
+                if (lstat(other.fileSystemRepresentation, &st) == 0) return other;
+        return path;
     }
 }

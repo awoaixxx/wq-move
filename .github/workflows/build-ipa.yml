@@ -10,7 +10,7 @@ on:
       tag:
         description: "Release tag to upload the IPA to"
         required: true
-        default: "v1.2"
+        default: "v1.5"
 
 permissions:
   contents: write
@@ -80,12 +80,12 @@ jobs:
           VERSION="${VERSION#V}"
           ASSET_NAME="WQMove-${VERSION}.ipa"
           cp "聊天记录迁移.ipa" "$ASSET_NAME"
-          RELEASE_ID=$(gh api "repos/xqwzka/wq-move/releases/tags/$TAG" --jq .id)
-          for ASSET_ID in $(gh api "repos/xqwzka/wq-move/releases/$RELEASE_ID/assets" --jq '.[].id'); do
-            gh api -X DELETE "repos/xqwzka/wq-move/releases/assets/$ASSET_ID"
+          RELEASE_ID=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG" --jq .id)
+          for ASSET_ID in $(gh api "repos/${{ github.repository }}/releases/$RELEASE_ID/assets" --jq '.[].id'); do
+            gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$ASSET_ID"
           done
           curl -sS -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: application/octet-stream" \
             --data-binary @"$ASSET_NAME" \
-            "https://uploads.github.com/repos/xqwzka/wq-move/releases/$RELEASE_ID/assets?name=$ASSET_NAME"
+            "https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$ASSET_NAME"

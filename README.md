@@ -2,13 +2,17 @@
 
 ios微信聊天迁移
 
-项目地址：https://github.com/xqwzka/wq-move
+项目地址：https://github.com/awoaixxx/wq-move
 
 由 AI 制作，感谢原项目开源作者 [kolbicz](https://github.com/kolbicz)。
 
-基于 [WQ Files](https://github.com/kolbicz/WQFiles) 的逃逸核心（`WQAccess` / `WQLaunchServices`，原样未改），界面全部重写。底层是 worse_query 沙盒技术，无需越狱、无需内核漏洞。仅支持 iOS 26.0–26.7.2 / 27.x；新版 iOS 随时可能让它失效。
+基于 [WQ Files](https://github.com/kolbicz/WQFiles) 的逃逸核心（`WQAccess` / `WQLaunchServices` / `WQUI` 等，v1.5 起同步上游 v0.9.93），界面全部重写。底层是 worse_query 沙盒技术，无需越狱、无需内核漏洞。仅支持 iOS 26.0–26.7.2 / 27.x；新版 iOS 随时可能让它失效。
 
 ## 更新说明
+
+### v1.5
+
+同步上游 WQ Files v0.9.93 逃逸核心：hotd0g 不再需要手动选文件夹、iOS 26 应用扩展识别改善、保护 DCIM/PhotoData 等系统文件夹；中文界面与微信聊天记录迁移、局域网传输功能不变。
 
 ### v1.4
 

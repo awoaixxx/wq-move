@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,8 +24,62 @@ static inline NSString *WQCanonicalVarPath(NSString *path)
     return path;
 }
 
-static inline int WQOpenDirectoryNoLinksFlags(NSString *path, int flags)
+// What WQOpenDirectoryNoLinksReport tells its caller about how it got there.
+typedef struct {
+    int walkError;        // errno of the refused step, 0 if the walk went through
+    BOOL singleOpen;      // reached by WQOpenDirectoryChecked instead
+} WQNoLinksReport;
+
+#ifdef WQ_ACCESS_SAFETY_TESTING
+// Tests: refuse the walk at this component, as iOS 15's kernel does.
+static NSString *WQTestRefusedComponent;
+#endif
+
+static inline BOOL WQWalkRefused(int err)
 {
+    // EINVAL: a kernel that rejects O_SEARCH outright.
+    return err == EPERM || err == EACCES || err == EINVAL;
+}
+
+// Opens a directory in one call and proves afterwards that no link was
+// followed: the opened directory's own path (F_GETPATH) must be exactly the
+// requested one. A symlink anywhere along the way gives a different path.
+// For kernels where the component walk below is refused: iOS 15 has no
+// O_SEARCH, so each ancestor is opened for reading, which the sandbox refuses
+// for the container parents, while a single open only needs to look them up.
+static inline int WQOpenDirectoryChecked(NSString *path, int flags)
+{
+    path = WQCanonicalVarPath(path);
+    if (![path hasPrefix:@"/"] || [path rangeOfString:@"\0"].location != NSNotFound) { errno = EINVAL; return -1; }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
+        if (!part.length) continue;
+        if ([part isEqualToString:@"."] || [part isEqualToString:@".."]) { errno = EINVAL; return -1; }
+        [parts addObject:part];
+    }
+    NSString *wanted = [@"/" stringByAppendingString:[parts componentsJoinedByString:@"/"]];
+    int mode = (flags == O_SEARCH) ? O_SEARCH : flags;
+    int fd = open(wanted.fileSystemRepresentation, mode | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && mode == O_SEARCH && WQWalkRefused(errno))
+        fd = open(wanted.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char real[MAXPATHLEN];
+    if (fcntl(fd, F_GETPATH, real) != 0) { int err = errno; close(fd); errno = err; return -1; }
+    NSString *got = [NSFileManager.defaultManager stringWithFileSystemRepresentation:real length:strlen(real)];
+    if (!got || ![got.precomposedStringWithCanonicalMapping isEqualToString:wanted.precomposedStringWithCanonicalMapping]) {
+        close(fd);
+        errno = ELOOP;
+        return -1;
+    }
+    return fd;
+}
+
+// Walks every component from "/" without following links. When a step is
+// refused (see WQOpenDirectoryChecked), opens the whole path in one checked
+// call instead; the report says which way it went.
+static inline int WQOpenDirectoryNoLinksReport(NSString *path, int flags, WQNoLinksReport *report)
+{
+    if (report) *report = (WQNoLinksReport){0};
     path = WQCanonicalVarPath(path);
     if (![path hasPrefix:@"/"] || [path rangeOfString:@"\0"].location != NSNotFound) { errno = EINVAL; return -1; }
     // Ancestors need traversal, not enumeration. A file/folder-specific sandbox
@@ -35,9 +90,18 @@ static inline int WQOpenDirectoryNoLinksFlags(NSString *path, int flags)
         if (!part.length) continue;
         if ([part isEqualToString:@"."] || [part isEqualToString:@".."]) { close(fd); errno = EINVAL; return -1; }
         int next = openat(fd, part.fileSystemRepresentation, O_SEARCH | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+#ifdef WQ_ACCESS_SAFETY_TESTING
+        if (next >= 0 && [part isEqualToString:WQTestRefusedComponent]) { close(next); next = -1; errno = EPERM; }
+#endif
         int err = errno;
         close(fd);
-        if (next < 0) { errno = err; return -1; }
+        if (next < 0) {
+            if (!WQWalkRefused(err)) { errno = err; return -1; }
+            int single = WQOpenDirectoryChecked(path, flags);
+            if (single < 0) { errno = err; return -1; }
+            if (report) *report = (WQNoLinksReport){ .walkError = err, .singleOpen = YES };
+            return single;
+        }
         fd = next;
     }
     if (flags == O_SEARCH) return fd;
@@ -46,6 +110,11 @@ static inline int WQOpenDirectoryNoLinksFlags(NSString *path, int flags)
     close(fd);
     if (result < 0) errno = err;
     return result;
+}
+
+static inline int WQOpenDirectoryNoLinksFlags(NSString *path, int flags)
+{
+    return WQOpenDirectoryNoLinksReport(path, flags, NULL);
 }
 
 static inline int WQOpenDirectoryNoLinks(NSString *path)
@@ -177,7 +246,13 @@ static inline BOOL WQCacheSwapRecover(int library)
             ssize_t n = S_ISLNK(current.st_mode) ? readlinkat(library, "Caches", link, sizeof(link) - 1) : -1;
             if (n < 0) { errno = EEXIST; return NO; }
             link[n] = 0;
-            if (![record[@"Target"] isEqualToString:[NSString stringWithUTF8String:link]]) { errno = EEXIST; return NO; }
+            // The link was created from the target's file-system form, which
+            // decomposes characters (é, ü, Hangul): compare in that form, or a
+            // precomposed target never matches and the swap stays stuck.
+            NSString *recorded = record[@"Target"];
+            BOOL ours = [recorded isEqualToString:[NSString stringWithUTF8String:link] ?: @""] ||
+                (recorded.length && strcmp(link, recorded.fileSystemRepresentation) == 0);
+            if (!ours) { errno = EEXIST; return NO; }
             if (unlinkat(library, "Caches", 0) != 0) return NO;
         }
         if (renameatx_np(library, WQCacheSaved, library, "Caches", RENAME_EXCL) != 0) return NO;
@@ -308,6 +383,115 @@ static inline BOOL WQCacheSwapBegin(int library, NSString *target)
     return symlinkat(target.fileSystemRepresentation, library, "Caches") == 0;
 }
 
+// --- Diagnostic App Group root swap (opt-in -DWQ_SPLORK_PROBE builds only) --
+// Splork's iOS 27.3+ route needs the App Group container ROOT (not just
+// Library/Caches, whose symlink 27.3 canonicalizes away) to resolve to the
+// target while containermanagerd issues a class-7/part-3 token. These two
+// helpers rename the app's own group root aside to a deterministic backup and
+// put a symlink in its place, then restore it. Because an interruption would
+// otherwise strand the app's own container, every step is fail-closed and the
+// backup is never removed: WQRootSwapRestore puts it back, and recovery after
+// a crash runs the same restore from a record the probe writes to Documents.
+static const char *const WQRootSwapSuffix = ".wq-rootswap-backup";
+
+// In directory `parent` (fd), rename entry `uuid` (which must be a real
+// directory) to `uuid<suffix>` and put a symlink `uuid -> target` in its
+// place. `backupName` returns the backup entry's name. Leaves the directory
+// unchanged on any error (if the symlink can't be made, the rename is undone).
+static inline BOOL WQRootSwapBegin(int parent, NSString *uuid, NSString *target, NSString **backupName)
+{
+    if (!uuid.length || !target.length) { errno = EINVAL; return NO; }
+    NSString *backup = [uuid stringByAppendingString:[NSString stringWithUTF8String:WQRootSwapSuffix]];
+    if (backupName) *backupName = backup;
+    struct stat st;
+    if (fstatat(parent, uuid.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) != 0) return NO;
+    if (!S_ISDIR(st.st_mode)) { errno = EINVAL; return NO; }   // only ever a real container
+    if (fstatat(parent, backup.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) == 0) { errno = EEXIST; return NO; }
+    if (errno != ENOENT) return NO;
+    if (renameatx_np(parent, uuid.fileSystemRepresentation, parent, backup.fileSystemRepresentation, RENAME_EXCL) != 0) return NO;
+    if (symlinkat(target.fileSystemRepresentation, parent, uuid.fileSystemRepresentation) != 0) {
+        int err = errno;
+        renameatx_np(parent, backup.fileSystemRepresentation, parent, uuid.fileSystemRepresentation, RENAME_EXCL);
+        errno = err;
+        return NO;
+    }
+    return YES;
+}
+
+// Undo WQRootSwapBegin, including after a crash: if `uuid` is our symlink,
+// remove it; then if `backup` is a directory, rename it back to `uuid`. Fails
+// closed rather than clobber a real `uuid` directory while a backup exists.
+// Idempotent: returns YES when there is nothing left to restore.
+static inline BOOL WQRootSwapRestore(int parent, NSString *uuid, NSString *backup)
+{
+    if (!uuid.length || !backup.length) { errno = EINVAL; return NO; }
+    struct stat st;
+    if (fstatat(parent, uuid.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISLNK(st.st_mode)) {
+            // Already a real entry. Only fine if no backup is waiting; a backup
+            // beside a real uuid is an inconsistency we refuse to resolve.
+            if (fstatat(parent, backup.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) == 0) { errno = EEXIST; return NO; }
+            return errno == ENOENT;
+        }
+        if (unlinkat(parent, uuid.fileSystemRepresentation, 0) != 0) return NO;
+    } else if (errno != ENOENT) return NO;
+    if (fstatat(parent, backup.fileSystemRepresentation, &st, AT_SYMLINK_NOFOLLOW) != 0)
+        return errno == ENOENT;   // nothing to restore
+    if (!S_ISDIR(st.st_mode)) { errno = EINVAL; return NO; }
+    return renameatx_np(parent, backup.fileSystemRepresentation, parent, uuid.fileSystemRepresentation, RENAME_EXCL) == 0;
+}
+
+// The newest version named by the AltStore source (source.json): the first
+// app's newest entry, "versions"[0]."version" (the format the source is
+// published in), or its own "version" where a source has that instead. A
+// short string; nil for anything else.
+static inline NSString *WQUpdateVersionInSource(NSData *data)
+{
+    if (!data.length) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    id apps = [json isKindOfClass:NSDictionary.class] ? json[@"apps"] : nil;
+    id app = [apps isKindOfClass:NSArray.class] && [apps count] ? [apps firstObject] : nil;
+    if (![app isKindOfClass:NSDictionary.class]) return nil;
+    id versions = app[@"versions"];
+    id newest = [versions isKindOfClass:NSArray.class] && [versions count] ? [versions firstObject] : nil;
+    id version = [newest isKindOfClass:NSDictionary.class] ? newest[@"version"] : nil;
+    if (![version isKindOfClass:NSString.class]) version = app[@"version"];
+    if (![version isKindOfClass:NSString.class] || ![version length] || [version length] > 20) return nil;
+    // Digits and dots only: "0.9.80-beta" or a trailing space compares as
+    // newer than 0.9.80 and would show the banner for the installed version.
+    NSCharacterSet *other = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."].invertedSet;
+    if ([version rangeOfCharacterFromSet:other].location != NSNotFound) return nil;
+    return version;
+}
+
+// "0.9.20" is newer than "0.9.9": the parts compare as numbers.
+static inline BOOL WQVersionIsNewer(NSString *candidate, NSString *mine)
+{
+    return candidate.length && [candidate compare:mine options:NSNumericSearch] == NSOrderedDescending;
+}
+
+// Importing with "Keep Both": the name a -wal/-shm/-journal file must take
+// when its database (same import, set `base`) was imported as `movedName`
+// instead ("db.sqlite" -> "db 2.sqlite" gives "db 2.sqlite-wal"). nil when
+// `name` is the database itself or the database kept its name: then `name`
+// is used as it is.
+static inline NSString *WQSQLiteCompanionNameForMoved(NSString *name, NSString *base, NSString *movedName)
+{
+    if (!movedName.length || !base.length || name.length <= base.length) return nil;
+    if ([[name substringToIndex:base.length] caseInsensitiveCompare:base] != NSOrderedSame) return nil;
+    return [movedName stringByAppendingString:[name substringFromIndex:base.length]];
+}
+
+// Up to `samples` indexes spread over `count` items, each once, in order
+// (2 of 2 gives 0 and 1; 3 of 10 gives 0, 3 and 6).
+static inline NSArray<NSNumber *> *WQSpreadSampleIndexes(NSUInteger count, NSUInteger samples)
+{
+    NSUInteger n = MIN(count, samples);
+    NSMutableArray<NSNumber *> *indexes = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) [indexes addObject:@(i * count / n)];
+    return indexes;
+}
+
 static inline BOOL WQAbsolutePathGrammar(NSString *path)
 {
     if (![path hasPrefix:@"/"] || path.length < 2 || [path rangeOfString:@"\0"].location != NSNotFound) return NO;
@@ -319,6 +503,40 @@ static inline BOOL WQAbsolutePathGrammar(NSString *path)
     return YES;
 }
 
+// The second half of WQCreateDirectoriesNoLinksMode when its walk is refused:
+// opens the deepest existing folder of `path` with WQOpenDirectoryChecked,
+// then creates the rest one component at a time below it, as the walk does.
+static inline int WQCreateDirectoriesCheckedMode(NSString *path, mode_t mode, int walkError)
+{
+    NSArray<NSString *> *parts = [[path componentsSeparatedByString:@"/"] filteredArrayUsingPredicate:
+                                  [NSPredicate predicateWithFormat:@"length > 0"]];
+    NSUInteger have = parts.count;
+    int fd = -1;
+    for (;;) {
+        NSString *prefix = [@"/" stringByAppendingString:[[parts subarrayWithRange:NSMakeRange(0, have)] componentsJoinedByString:@"/"]];
+        fd = WQOpenDirectoryChecked(prefix, O_SEARCH);
+        if (fd >= 0) break;
+        if (errno != ENOENT || have == 0) { errno = walkError; return -1; }
+        have--;
+    }
+    for (NSUInteger i = have; i < parts.count; i++) {
+        const char *part = parts[i].fileSystemRepresentation;
+        if (mkdirat(fd, part, mode) != 0 && errno != EEXIST) { int err = errno; close(fd); errno = err; return -1; }
+        if (!WQSyncDirectory(fd)) { int err = errno; close(fd); errno = err; return -1; }
+        int next = openat(fd, part, O_SEARCH | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (next < 0 && WQWalkRefused(errno)) next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        int err = errno;
+        close(fd);
+        if (next < 0) { errno = err; return -1; }
+        fd = next;
+    }
+    int result = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int err = errno;
+    close(fd);
+    if (result < 0) errno = err;
+    return result;
+}
+
 static inline int WQCreateDirectoriesNoLinksMode(NSString *path, mode_t mode)
 {
     path = WQCanonicalVarPath(path);
@@ -328,6 +546,16 @@ static inline int WQCreateDirectoriesNoLinksMode(NSString *path, mode_t mode)
     for (NSString *part in [path componentsSeparatedByString:@"/"]) {
         if (!part.length) continue;
         int next = openat(fd, part.fileSystemRepresentation, O_SEARCH | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+#ifdef WQ_ACCESS_SAFETY_TESTING
+        if (next >= 0 && [part isEqualToString:WQTestRefusedComponent]) { close(next); next = -1; errno = EPERM; }
+#endif
+        if (next < 0 && WQWalkRefused(errno)) {
+            // Refused on the way down (iOS 15): continue from the deepest
+            // folder that already exists, opened in one checked call.
+            int err = errno;
+            close(fd);
+            return WQCreateDirectoriesCheckedMode(path, mode, err);
+        }
         if (next < 0 && errno == ENOENT) {
             if (mkdirat(fd, part.fileSystemRepresentation, mode) != 0 && errno != EEXIST) { int err = errno; close(fd); errno = err; return -1; }
             if (!WQSyncDirectory(fd)) { int err = errno; close(fd); errno = err; return -1; }
@@ -420,4 +648,106 @@ static inline NSComparisonResult WQBackupStampCompare(NSString *a, NSString *b)
     }
     return NSOrderedSame;
 }
+// iOS 27.2 replaced the container's identifier attribute with
+// "com.apple.containermanager.identity", text lines such as
+// "v: 01", "schema: 002", "uuid: …", "identifier: group.com.apple.newsd".
+// Returns the identifier, or nil when the text has none or several.
+static inline NSString *WQIdentityAttributeIdentifier(NSData *value)
+{
+    if (value.length == 0 || value.length > 4096) return nil;
+    NSString *text = [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding];
+    if (!text) return nil;
+    NSString *found = nil;
+    for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (![line hasPrefix:@"identifier:"]) continue;
+        NSString *ident = [[line substringFromIndex:11] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!ident.length || [ident rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound) return nil;
+        if (found) return nil;
+        found = ident;
+    }
+    return found;
+}
+// The App Group folder the container manager hands out tokens for. Inside
+// LiveContainer, NSFileManager returns a stand-in under LiveContainer's own
+// group (<real group>/LiveContainer/Data/AppGroup/<id>); the token is for the
+// real group's Library/Caches, so swapping the stand-in never works (#65).
+static inline NSString *WQGroupRootForPath(NSString *path)
+{
+    if (!path.length) return nil;
+    NSRange lc = [path rangeOfString:@"/LiveContainer/Data/AppGroup/"];
+    if (lc.location == NSNotFound) return path;
+    NSString *real = [path substringToIndex:lc.location];
+    // Only a container directly under Shared/AppGroup qualifies.
+    NSString *parent = WQCanonicalVarPath(real.stringByDeletingLastPathComponent);
+    if (![parent isEqualToString:@"/private/var/mobile/Containers/Shared/AppGroup"]) return path;
+    return real;
+}
+
+// The group container root from the path an App Group token covers:
+// "/private/var/mobile/Containers/Shared/AppGroup/<one name>/Library/Caches"
+// gives ".../AppGroup/<one name>"; anything else gives nil.
+static inline NSString *WQGroupRootFromTokenPath(NSString *path)
+{
+    if (!path.length) return nil;
+    NSString *p = WQCanonicalVarPath(path);
+    if (![p hasSuffix:@"/Library/Caches"]) return nil;
+    NSString *root = [p substringToIndex:p.length - @"/Library/Caches".length];
+    if (![root.stringByDeletingLastPathComponent isEqualToString:@"/private/var/mobile/Containers/Shared/AppGroup"]) return nil;
+    NSString *name = root.lastPathComponent;
+    if (!name.length || [name isEqualToString:@"."] || [name isEqualToString:@".."]) return nil;
+    return root;
+}
+
+// The bundle ID the Siri Shortcuts service (siriactionsd) identifies a
+// client by: -[VCAccessSpecifier bundleIdentifierFromTask] (iOS 17.3.1 and
+// 27.2) takes the part after the team ID of the application-identifier
+// entitlement ("TEAMID.bundle.id"), or the code-signing identifier when
+// there is none. allowConnection then refuses any client without an
+// LSBundleRecord under that ID (XPC interrupted, then 4097). nil when
+// neither is there.
+static inline NSString *WQSiriClientBundleID(NSString *applicationIdentifier, NSString *signingIdentifier)
+{
+    if (applicationIdentifier.length) {
+        NSRange dot = [applicationIdentifier rangeOfString:@"."];
+        if (dot.location == NSNotFound) return applicationIdentifier;
+        NSString *bundle = [applicationIdentifier substringFromIndex:NSMaxRange(dot)];
+        return bundle.length ? bundle : nil;
+    }
+    return signingIdentifier.length ? signingIdentifier : nil;
+}
+
+// Signulous signs every app under an App ID of its own, "app.<word><digits>.
+// <word><digits>" (seen: app.black2545.jasper7513, issue #95), and keeps the
+// app's own bundle ID unless "Match provisioning identifier" is on. Loose on
+// purpose: only used to name that option in a message.
+static inline BOOL WQSiriIDLooksLikeSignulous(NSString *bundleID)
+{
+    if (!bundleID.length) return NO;
+    NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"^app\\.[a-z]+[0-9]+\\.[a-z]+[0-9]+$" options:0 error:nil];
+    return [pattern firstMatchInString:bundleID options:0 range:NSMakeRange(0, bundleID.length)] != nil;
+}
+
+// Apple patched worse_query in iOS 27.3 beta 2 (build 24C5049d; beta 1 was
+// 24C5037i and still works). `build` is kern.osversion, e.g. "24C5049d":
+// iOS major - 3 as a number, a letter per minor-release train, then the build
+// (betas 5xxx, releases below 1000). Patched: every later train and iOS, and
+// in the 24C train every build except betas before 24C5049. NO for an
+// unreadable build.
+static inline BOOL WQWorseQueryPatchedBuild(NSString *build)
+{
+    const char *s = build.UTF8String;
+    if (!s) return NO;
+    int major = 0, number = 0, digits = 0;
+    while (*s >= '0' && *s <= '9') { major = major * 10 + (*s++ - '0'); digits++; }
+    if (!digits || *s < 'A' || *s > 'Z') return NO;
+    char train = *s++;
+    digits = 0;
+    while (*s >= '0' && *s <= '9' && digits < 6) { number = number * 10 + (*s++ - '0'); digits++; }
+    if (!digits) return NO;
+    if (major != 24) return major > 24;
+    if (train != 'C') return train > 'C';
+    return !(number >= 5000 && number < 5049);
+}
+
 #endif

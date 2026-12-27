@@ -8,7 +8,8 @@
 //  https://github.com/forcequitOS/worse_query, GPL-3.0-or-later.
 //  This app is GPL-3.0-or-later as well (see LICENSE).
 //
-//  Only the escape core (WQAccess/WQLaunchServices) is reused unchanged;
+//  The escape core (WQAccess/WQLaunchServices/WQUI and dependencies) is
+//  synced from upstream WQ Files v0.9.93;
 //  the UI below is new and minimal: pick a source (a WeChat app or the
 //  on-device 聊天记录 temp folder) and a target, pick chat-record folders,
 //  move them. A folder in the target that already has the same name is
@@ -27,6 +28,43 @@
 #import "WQLaunchServices.h"
 #import "WQUI.h"
 #import "WQMVTransfer.h"
+
+// Favorites storage required by the upstream WQUI module (in WQ Files this
+// lives in its main.m). Same NSUserDefaults format as upstream.
+static NSString *const kWQMVFavoritesKey = @"WQFavorites";
+static NSArray<NSDictionary *> *WQMVFavorites(void)
+{
+    NSArray *stored = [NSUserDefaults.standardUserDefaults arrayForKey:kWQMVFavoritesKey];
+    NSMutableArray<NSDictionary *> *favorites = [NSMutableArray array];
+    for (id entry in stored) {
+        if ([entry isKindOfClass:NSDictionary.class] &&
+            [entry[@"path"] isKindOfClass:NSString.class]) {
+            [favorites addObject:entry];
+        }
+    }
+    return favorites;
+}
+BOOL wq_is_favorite(NSString *path)
+{
+    for (NSDictionary *entry in WQMVFavorites()) {
+        if ([entry[@"path"] isEqualToString:path]) return YES;
+    }
+    return NO;
+}
+void wq_set_favorite(NSString *path, NSString *_Nullable title, BOOL readOnly, BOOL add)
+{
+    NSMutableArray<NSDictionary *> *favorites = [WQMVFavorites() mutableCopy];
+    NSUInteger index = NSNotFound;
+    for (NSUInteger i = 0; i < favorites.count; i++) {
+        if ([favorites[i][@"path"] isEqualToString:path]) { index = i; break; }
+    }
+    if (add && index == NSNotFound) {
+        [favorites addObject:@{@"path": path, @"title": title ?: path, @"readOnly": @(readOnly)}];
+    } else if (!add && index != NSNotFound) {
+        [favorites removeObjectAtIndex:index];
+    }
+    [NSUserDefaults.standardUserDefaults setObject:favorites forKey:kWQMVFavoritesKey];
+}
 
 #pragma mark - Small helpers
 
