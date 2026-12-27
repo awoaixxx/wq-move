@@ -10,7 +10,7 @@ on:
       tag:
         description: "Release tag to upload the IPA to"
         required: true
-        default: "v1.5"
+        default: "v1.6"
 
 permissions:
   contents: write
